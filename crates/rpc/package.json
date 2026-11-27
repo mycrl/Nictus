@@ -1,0 +1,19 @@
+{
+    "name": "@nictus/rpc",
+    "private": true,
+    "version": "0.1.0",
+    "type": "module",
+    "files": [
+        "./index.ts",
+        "./dist"
+    ],
+    "exports": {
+        ".": {
+            "types": "./index.ts",
+            "import": "./index.ts"
+        }
+    },
+    "scripts": {
+        "build": "wasm-pack build --target web --out-dir ./dist --out-name index"
+    }
+}

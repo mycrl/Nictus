@@ -1,0 +1,303 @@
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use axum::body::Bytes;
+use parking_lot::RwLock;
+use rpc::{
+    Node, NodeEvent, NodeOfflineReason, RTCIceServer, RpcFault, Session, SessionParams,
+    VideoCapabilities,
+    server::{Backend, NodeTransport},
+};
+
+use tokio::sync::mpsc::UnboundedSender;
+use uuid::Uuid;
+
+struct NodeEntry {
+    name: String,
+    capabilities: VideoCapabilities,
+    last_seen: Instant,
+    snapshot: Option<Bytes>,
+    snapshot_revision: u64,
+    transport: Option<NodeTransport>,
+}
+
+struct BrowserEntry {
+    output: UnboundedSender<NodeEvent>,
+}
+
+#[derive(Default)]
+struct Registry {
+    nodes: HashMap<String, NodeEntry>,
+    browsers: HashMap<u64, BrowserEntry>,
+    sessions: HashMap<String, String>,
+}
+
+/// In-memory RPC and streaming backend.
+pub struct Service {
+    registry: Arc<RwLock<Registry>>,
+    ice_servers: Arc<[RTCIceServer]>,
+    node_timeout: Duration,
+}
+
+/// One immutable cached preview revision.
+pub struct CachedSnapshot {
+    /// JPEG bytes uploaded by the node.
+    pub jpeg: Bytes,
+    /// Monotonic revision assigned by the router.
+    pub revision: u64,
+}
+
+impl Service {
+    /// Creates an empty backend.
+    pub fn new(ice_servers: Vec<RTCIceServer>, node_timeout: Duration) -> Self {
+        Self {
+            registry: Arc::new(RwLock::new(Registry::default())),
+            ice_servers: ice_servers.into(),
+            node_timeout,
+        }
+    }
+
+    fn public_node(id: &str, node: &NodeEntry) -> Node {
+        Node {
+            id: id.to_owned(),
+            name: node.name.clone(),
+            capabilities: node.capabilities.clone(),
+        }
+    }
+
+    fn broadcast(&self, event: NodeEvent) {
+        let registry = self.registry.read();
+        for browser in registry.browsers.values() {
+            let _ = browser.output.send(event.clone());
+        }
+    }
+
+    /// Returns the latest cached preview for one node.
+    pub fn cached_snapshot(&self, node: &str) -> Option<CachedSnapshot> {
+        self.registry.read().nodes.get(node).and_then(|node| {
+            node.snapshot.as_ref().map(|jpeg| CachedSnapshot {
+                jpeg: jpeg.clone(),
+                revision: node.snapshot_revision,
+            })
+        })
+    }
+
+    /// Stores one uploaded preview and returns its new revision.
+    pub fn store_snapshot(&self, node: &str, jpeg: Bytes) -> Option<u64> {
+        let revision = {
+            let mut registry = self.registry.write();
+            let entry = registry.nodes.get_mut(node)?;
+            entry.last_seen = Instant::now();
+            entry.snapshot = Some(jpeg);
+            entry.snapshot_revision += 1;
+            entry.snapshot_revision
+        };
+
+        self.broadcast(NodeEvent::SnapshotUpdated {
+            node: node.to_owned(),
+            revision,
+        });
+
+        Some(revision)
+    }
+}
+
+#[rpc::protorpc::async_trait]
+impl Backend for Service {
+    async fn register(
+        &self,
+        name: String,
+        capabilities: VideoCapabilities,
+    ) -> Result<String, RpcFault> {
+        if name.trim().is_empty() {
+            return Err(RpcFault::new("node name must not be empty"));
+        }
+
+        if capabilities.codecs.is_empty() {
+            return Err(RpcFault::new("at least one encoder codec is required"));
+        }
+
+        if capabilities.resolutions.is_empty() {
+            return Err(RpcFault::new("at least one output resolution is required"));
+        }
+
+        if capabilities.frame_rates.is_empty() {
+            return Err(RpcFault::new("at least one frame rate is required"));
+        }
+
+        let node_id = Uuid::new_v4().to_string();
+        self.registry.write().nodes.insert(
+            node_id.clone(),
+            NodeEntry {
+                name,
+                capabilities,
+                last_seen: Instant::now(),
+                snapshot: None,
+                snapshot_revision: 0,
+                transport: None,
+            },
+        );
+
+        Ok(node_id)
+    }
+
+    async fn heartbeat(&self, node: String) -> Result<(), RpcFault> {
+        let mut registry = self.registry.write();
+        let entry = registry
+            .nodes
+            .get_mut(&node)
+            .ok_or_else(|| RpcFault::new("node not found"))?;
+
+        entry.last_seen = Instant::now();
+
+        Ok(())
+    }
+
+    async fn nodes(&self) -> Result<Vec<Node>, RpcFault> {
+        let registry = self.registry.read();
+        let mut nodes = registry
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.transport.is_some())
+            .map(|(id, node)| Self::public_node(id, node))
+            .collect::<Vec<_>>();
+
+        nodes.sort_by(|left, right| left.name.cmp(&right.name));
+
+        Ok(nodes)
+    }
+
+    async fn attach_node(&self, node: String, transport: NodeTransport) -> Result<(), RpcFault> {
+        let public = {
+            let mut registry = self.registry.write();
+            let entry = registry
+                .nodes
+                .get_mut(&node)
+                .ok_or_else(|| RpcFault::new("node not found"))?;
+
+            entry.transport = Some(transport);
+
+            Self::public_node(&node, entry)
+        };
+
+        self.broadcast(NodeEvent::NodeOnline { node: public });
+
+        Ok(())
+    }
+
+    async fn detach_node(&self, node: &str) {
+        let removed = self.registry.write().nodes.remove(node);
+        if removed.is_some() {
+            self.broadcast(NodeEvent::NodeOffline {
+                node: node.to_owned(),
+                reason: NodeOfflineReason::Disconnected,
+            });
+        }
+    }
+
+    async fn attach_browser(
+        &self,
+        id: u64,
+        output: UnboundedSender<NodeEvent>,
+    ) -> Result<(), RpcFault> {
+        self.registry
+            .write()
+            .browsers
+            .insert(id, BrowserEntry { output });
+
+        Ok(())
+    }
+
+    async fn detach_browser(&self, id: u64) {
+        self.registry.write().browsers.remove(&id);
+    }
+
+    async fn open_session(
+        &self,
+        params: SessionParams,
+    ) -> Result<(Session, NodeTransport), RpcFault> {
+        {
+            if params.settings.fps == 0 {
+                return Err(RpcFault::new("frame rate must be greater than zero"));
+            }
+
+            if params.settings.bitrate_kbps == 0 {
+                return Err(RpcFault::new("bitrate must be greater than zero"));
+            }
+
+            if params.settings.resolution.width == 0 || params.settings.resolution.height == 0 {
+                return Err(RpcFault::new("resolution must be greater than zero"));
+            }
+        }
+
+        let mut registry = self.registry.write();
+        let node = registry
+            .nodes
+            .get(&params.node)
+            .ok_or_else(|| RpcFault::new("node not found"))?;
+
+        let transport = node
+            .transport
+            .clone()
+            .ok_or_else(|| RpcFault::new("node transport is not attached"))?;
+
+        if !node.capabilities.codecs.contains(&params.settings.codec) {
+            return Err(RpcFault::new("codec is not supported by this node"));
+        }
+
+        if !node
+            .capabilities
+            .resolutions
+            .contains(&params.settings.resolution)
+        {
+            return Err(RpcFault::new("resolution is not supported by this node"));
+        }
+
+        if !node.capabilities.frame_rates.contains(&params.settings.fps) {
+            return Err(RpcFault::new("frame rate is not supported by this node"));
+        }
+
+        let session = Session {
+            id: Uuid::new_v4().to_string(),
+            node: params.node.clone(),
+            settings: params.settings,
+            ice_servers: self.ice_servers.to_vec(),
+        };
+
+        registry.sessions.insert(session.id.clone(), params.node);
+
+        Ok((session, transport))
+    }
+
+    async fn session_finished(&self, session: &str) {
+        self.registry.write().sessions.remove(session);
+    }
+
+    fn maintain(&self) {
+        let expired = {
+            let mut registry = self.registry.write();
+            let expired = registry
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.last_seen.elapsed() >= self.node_timeout)
+                .map(|(id, _)| id.clone())
+                .collect::<Vec<_>>();
+
+            for id in &expired {
+                registry.nodes.remove(id);
+            }
+
+            expired
+        };
+
+        for node in expired {
+            self.broadcast(NodeEvent::NodeOffline {
+                node,
+                reason: NodeOfflineReason::HeartbeatTimeout,
+            });
+        }
+    }
+}

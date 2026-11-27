@@ -1,0 +1,18 @@
+[package]
+name = "nictus-convert"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Audio and video conversion for the Nictus media pipeline"
+
+[target.'cfg(windows)'.dependencies]
+thiserror = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+anyhow = { workspace = true }
+bindgen = { workspace = true }
+cc = { workspace = true }

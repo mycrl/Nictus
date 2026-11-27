@@ -1,0 +1,253 @@
+use std::{fs, path::Path, sync::Arc};
+
+use anyhow::{Context, Result, bail};
+use reqwest::Url;
+use serde::Deserialize;
+use streaming::VideoResolution;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Server {
+    /// Router base URL, for example `http://127.0.0.1:8080`.
+    pub address: String,
+    /// Name shown to browsers.
+    pub name: String,
+    /// Heartbeat interval in seconds.
+    #[serde(default = "Server::default_heartbeat")]
+    pub heartbeat_seconds: u64,
+    /// Reconnect delay after the server RPC connection fails.
+    #[serde(default = "Server::default_reconnect")]
+    pub reconnect_seconds: u64,
+}
+
+impl Server {
+    /// Converts the router base URL into the node RPC WebSocket URL.
+    pub fn websocket_url(&self) -> Result<String> {
+        let mut url = Url::parse(self.address.trim())
+            .context("server.address must be a valid HTTP or HTTPS URL")?;
+        let scheme = match url.scheme() {
+            "http" => "ws",
+            "https" => "wss",
+            value => bail!("server.address must use http or https, not {value}"),
+        };
+
+        url.set_scheme(scheme)
+            .map_err(|_| anyhow::anyhow!("failed to derive WebSocket scheme"))?;
+        url.set_path("/node/ws");
+        url.set_query(None);
+        url.set_fragment(None);
+
+        Ok(url.to_string())
+    }
+
+    fn default_heartbeat() -> u64 {
+        10
+    }
+
+    fn default_reconnect() -> u64 {
+        3
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Capture {
+    /// Monitor device name or friendly name used for streaming and snapshots.
+    ///
+    /// `None` uses the primary display. A configured display that is no longer
+    /// available falls back to the primary display or the first active display.
+    pub monitor: Option<String>,
+    /// Whether Windows Graphics Capture includes the cursor.
+    #[serde(default = "Capture::default_cursor")]
+    pub cursor: bool,
+    /// Whether Windows Graphics Capture draws its capture border.
+    #[serde(default = "Capture::default_draw_border")]
+    pub draw_border: bool,
+    /// Output resolutions advertised to browsers.
+    #[serde(default)]
+    pub resolutions: Vec<VideoResolution>,
+    /// Output frame rates advertised to browsers.
+    #[serde(default)]
+    pub frame_rates: Vec<u32>,
+}
+
+impl Capture {
+    fn default_cursor() -> bool {
+        true
+    }
+
+    fn default_draw_border() -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Snapshot {
+    /// Whether the host uploads periodic browser previews.
+    #[serde(default = "Snapshot::default_enable")]
+    pub enabled: bool,
+    /// Delay between screenshot uploads.
+    #[serde(default = "Snapshot::default_interval")]
+    pub interval: u64,
+    /// JPEG quality from 1 through 100.
+    #[serde(default = "Snapshot::default_quality")]
+    pub quality: u8,
+}
+
+impl Snapshot {
+    fn default_enable() -> bool {
+        true
+    }
+
+    fn default_interval() -> u64 {
+        60
+    }
+
+    fn default_quality() -> u8 {
+        80
+    }
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            enabled: Self::default_enable(),
+            interval: Self::default_interval(),
+            quality: Self::default_quality(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Audio {
+    /// Enable WASAPI output-loopback capture.
+    #[serde(default = "Audio::default_enable")]
+    pub enabled: bool,
+    /// Output device name used for loopback capture.
+    ///
+    /// `None` uses the Windows default output device. A configured device that
+    /// is no longer available also falls back to the default.
+    pub device: Option<String>,
+}
+
+impl Audio {
+    fn default_enable() -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Input {
+    /// Whether the browser may inject mouse and keyboard events.
+    #[serde(default = "Input::default_enable")]
+    pub enabled: bool,
+}
+
+impl Input {
+    fn default_enable() -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Streaming {
+    /// Number of candidates gathered before the offer is sent.
+    #[serde(default = "Streaming::default_ice_candidate_pool_size")]
+    pub ice_candidate_pool_size: u8,
+}
+
+impl Streaming {
+    fn default_ice_candidate_pool_size() -> u8 {
+        4
+    }
+}
+
+impl Default for Streaming {
+    fn default() -> Self {
+        Self {
+            ice_candidate_pool_size: Self::default_ice_candidate_pool_size(),
+        }
+    }
+}
+
+/// Node runtime configuration.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Config {
+    /// RPC server connection.
+    pub server: Server,
+    /// Screen capture settings.
+    pub capture: Capture,
+    /// Periodic browser snapshot settings.
+    #[serde(default)]
+    pub snapshot: Snapshot,
+    /// System-audio loopback settings.
+    pub audio: Audio,
+    /// Browser mouse and keyboard injection.
+    #[serde(default)]
+    pub input: Input,
+    /// WebRTC networking settings.
+    #[serde(default)]
+    pub streaming: Streaming,
+}
+
+impl Config {
+    /// Loads and validates one TOML configuration file.
+    pub fn load(path: impl AsRef<Path>) -> Result<Arc<Self>> {
+        let config: Self = toml::from_str(&fs::read_to_string(path.as_ref())?)?;
+
+        {
+            if config.server.name.trim().is_empty() {
+                bail!("server.name must not be empty");
+            }
+
+            config.server.websocket_url()?;
+
+            if config.snapshot.enabled && config.snapshot.interval == 0 {
+                bail!("snapshot.interval must be greater than zero");
+            }
+
+            if !(1..=100).contains(&config.snapshot.quality) {
+                bail!("snapshot.quality must be between 1 and 100");
+            }
+
+            if config.capture.resolutions.is_empty() {
+                bail!("capture.resolutions must not be empty");
+            }
+
+            if config
+                .capture
+                .resolutions
+                .iter()
+                .any(|resolution| resolution.width == 0 || resolution.height == 0)
+            {
+                bail!("capture.resolutions must be greater than zero");
+            }
+
+            if config.capture.resolutions.iter().any(|resolution| {
+                !resolution.width.is_multiple_of(2) || !resolution.height.is_multiple_of(2)
+            }) {
+                bail!("capture.resolutions must have even dimensions");
+            }
+
+            if config.capture.frame_rates.is_empty() {
+                bail!("capture.frame-rates must not be empty");
+            }
+
+            if config
+                .capture
+                .frame_rates
+                .iter()
+                .any(|frame_rate| !(1..=1000).contains(frame_rate))
+            {
+                bail!("capture.frame-rates must be between 1 and 1000");
+            }
+        }
+
+        Ok(config.into())
+    }
+}

@@ -1,0 +1,144 @@
+syntax = "proto3";
+
+package nictus.rpc;
+
+enum VideoCodec {
+    VIDEO_CODEC_H264 = 0;
+    VIDEO_CODEC_AV1 = 1;
+}
+
+message VideoResolution {
+    uint32 width = 1;
+    uint32 height = 2;
+}
+
+message VideoCapabilities {
+    repeated VideoCodec codecs = 1;
+    repeated VideoResolution resolutions = 2;
+    repeated uint32 frame_rates = 3;
+}
+
+message VideoSettings {
+    VideoCodec codec = 1;
+    VideoResolution resolution = 2;
+    uint32 fps = 3;
+    uint32 bitrate_kbps = 4;
+}
+
+message IceServer {
+    repeated string urls = 1;
+    optional string username = 2;
+    optional string credential = 3;
+}
+
+message Node {
+    string id = 1;
+    string name = 2;
+    VideoCapabilities capabilities = 3;
+}
+
+message Session {
+    string id = 1;
+    string node = 2;
+    VideoSettings settings = 3;
+    repeated IceServer ice_servers = 4;
+}
+
+message SessionParams {
+    string node = 1;
+    VideoSettings settings = 2;
+}
+
+message Empty {}
+
+message RegisterRequest {
+    string name = 1;
+    VideoCapabilities capabilities = 2;
+}
+
+message RegisterResponse {
+    string node_id = 1;
+}
+
+message NodeRequest {
+    string node = 1;
+}
+
+message NodeList {
+    repeated Node nodes = 1;
+}
+
+message NodeOffline {
+    string node = 1;
+    string reason = 2;
+}
+
+message SnapshotUpdated {
+    string node = 1;
+    uint64 revision = 2;
+}
+
+message NodeEvent {
+    oneof event {
+        NodeList node_list = 1;
+        Node node_online = 2;
+        Node node_updated = 3;
+        NodeOffline node_offline = 4;
+        SnapshotUpdated snapshot_updated = 5;
+    }
+}
+
+message SdpDescription {
+    string kind = 1;
+    string sdp = 2;
+}
+
+message IceCandidate {
+    string candidate = 1;
+    string sdp_mid = 2;
+    uint32 sdp_mline_index = 3;
+}
+
+message Signal {
+    oneof signal {
+        SdpDescription offer = 1;
+        SdpDescription answer = 2;
+        IceCandidate ice_candidate = 3;
+    }
+}
+
+message BrowserSessionMessage {
+    oneof message {
+        SessionParams open = 1;
+        Signal signal = 2;
+    }
+}
+
+message HostSessionMessage {
+    oneof message {
+        Session open = 1;
+        Signal signal = 2;
+    }
+}
+
+message SessionServerMessage {
+    oneof message {
+        Session opened = 1;
+        Signal signal = 2;
+    }
+}
+
+service NodeControl {
+    rpc Register(RegisterRequest) returns (RegisterResponse);
+    rpc Heartbeat(NodeRequest) returns (Empty);
+}
+
+service BrowserControl {
+    rpc Nodes(Empty) returns (NodeList);
+    rpc WatchNodes(Empty) returns (stream NodeEvent);
+    rpc OpenSession(stream BrowserSessionMessage) returns (stream SessionServerMessage);
+}
+
+service HostSession {
+    rpc Open(stream HostSessionMessage) returns (stream SessionServerMessage);
+}

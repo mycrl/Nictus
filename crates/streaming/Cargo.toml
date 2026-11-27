@@ -1,0 +1,17 @@
+[package]
+name = "nictus-streaming"
+version = "0.0.1"
+edition = "2024"
+description = "Facilitating high-level interactions between Rust and WebRTC"
+license = "MIT"
+
+[dependencies]
+futures = { version = "0.3.34", features = ["alloc"] }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
+
+[build-dependencies]
+anyhow = { workspace = true }
+bindgen = { workspace = true }
+cc = { workspace = true }

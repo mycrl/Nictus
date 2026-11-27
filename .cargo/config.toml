@@ -1,0 +1,10 @@
+[env]
+FFMPEG_DIR = { value = "third_party/ffmpeg", relative = true }
+LIBPLACEBO_DIR = { value = "third_party/libplacebo-install", relative = true }
+WEBRTC_DIR = { value = "third_party/webrtc/src", relative = true }
+
+[build]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "getrandom_backend=\"wasm_js\""]

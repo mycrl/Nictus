@@ -1,0 +1,28 @@
+[package]
+name = "nictus-host"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Nictus headless streaming host"
+
+[[bin]]
+name = "node"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+capture = { workspace = true }
+clap = { workspace = true }
+futures-channel = "0.3"
+futures-util = { workspace = true }
+input = { workspace = true }
+parking_lot = { workspace = true }
+reqwest = { workspace = true }
+rpc = { workspace = true }
+streaming = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

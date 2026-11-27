@@ -1,0 +1,16 @@
+{
+    "name": "nictus",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "setup": "node build.js setup",
+        "build": "node build.js build",
+        "build:rpc": "yarn workspace @nictus/rpc build",
+        "build:renderer": "yarn workspace @nictus/renderer build",
+        "build:browser": "yarn build:renderer"
+    },
+    "workspaces": [
+        "./renderer",
+        "./crates/rpc"
+    ]
+}

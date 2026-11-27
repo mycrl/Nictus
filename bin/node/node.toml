@@ -1,0 +1,29 @@
+[server]
+address = "http://127.0.0.1:8080"
+name = "Nictus Host"
+heartbeat-seconds = 10
+reconnect-seconds = 3
+
+[capture]
+# monitor = "\\\\.\\DISPLAY5"
+cursor = true
+draw-border = false
+resolutions = [
+    { width = 1920, height = 1200 },
+]
+frame-rates = [30, 60]
+
+[snapshot]
+enabled = true
+interval = 60
+quality = 80
+
+[audio]
+enabled = true
+# device = "Speakers (Realtek(R) Audio)"
+
+[input]
+enabled = true
+
+[streaming]
+ice-candidate-pool-size = 4
