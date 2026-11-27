@@ -43,7 +43,7 @@ const convertThirdPartyDir = thirdPartyDir;
 const libplaceboSourceDir = path.join(convertThirdPartyDir, "libplacebo");
 const libplaceboBuildDir = path.join(convertThirdPartyDir, "libplacebo-build");
 const libplaceboInstallDir = path.join(convertThirdPartyDir, "libplacebo-install");
-const rpcWasmOutput = path.join(root, "crates", "rpc", "dist");
+const gatewayWasmOutput = path.join(root, "crates", "gateway", "dist");
 
 const WEBRTC_BRANCH = "branch-heads/8037";
 const LIBPLACEBO_VERSION = "v7.387.0";
@@ -83,7 +83,7 @@ async function build() {
     }
 
     if (!skipBrowser) {
-        await phase("WebAssembly RPC", buildRpcWasm);
+        await phase("WebAssembly Gateway", buildGatewayWasm);
         await phase("Browser application", () => runYarn(["build:browser"]));
     }
 
@@ -109,7 +109,7 @@ async function build() {
     console.log(`\nArtifacts: ${distRoot}`);
 }
 
-async function buildRpcWasm() {
+async function buildGatewayWasm() {
     run(cargoExecutable(), [
         "build",
         "--profile",
@@ -117,7 +117,7 @@ async function buildRpcWasm() {
         "--target",
         "wasm32-unknown-unknown",
         "-p",
-        "nictus-rpc",
+        "nictus-gateway",
     ]);
 
     let bindgen = await findExecutable("wasm-bindgen.exe", ["--version"]);
@@ -131,10 +131,18 @@ async function buildRpcWasm() {
         "target",
         "wasm32-unknown-unknown",
         cargoProfile,
-        "nictus_rpc.wasm",
+        "nictus_gateway.wasm",
     );
-    await mkdir(rpcWasmOutput, { recursive: true });
-    run(bindgen, ["--target", "web", "--out-dir", rpcWasmOutput, "--out-name", "index", wasm]);
+    await mkdir(gatewayWasmOutput, { recursive: true });
+    run(bindgen, [
+        "--target",
+        "web",
+        "--out-dir",
+        gatewayWasmOutput,
+        "--out-name",
+        "index",
+        wasm,
+    ]);
 }
 
 async function setupStreamingDependencies() {

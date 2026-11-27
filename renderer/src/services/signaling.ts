@@ -1,5 +1,5 @@
-import type { IceCandidate, SdpDescription, Signal } from "@nictus/rpc";
-import { api } from "./api";
+import type { IceCandidate, SdpDescription, Signal } from "@nictus/gateway";
+import { gatewayClient } from "./gateway";
 
 type SignalKind = Signal["kind"];
 type SignalValue = Signal["value"];
@@ -36,7 +36,7 @@ export class SignalingService {
             return;
         }
 
-        this.unsubscribe = api.watchSession(
+        this.unsubscribe = gatewayClient.watchSession(
             this.sessionId,
             (signal) => {
                 this.handleSignal(signal);
@@ -74,7 +74,7 @@ export class SignalingService {
         this.handlers.clear();
 
         try {
-            await api.closeSession(this.sessionId);
+            await gatewayClient.closeSession(this.sessionId);
         } catch {
             // The session may already have expired.
         }
@@ -85,7 +85,7 @@ export class SignalingService {
             return;
         }
 
-        await api.sendSignal(this.sessionId, signal);
+        await gatewayClient.sendSignal(this.sessionId, signal);
     }
 
     private handleSignal(signal: Signal): void {

@@ -9,7 +9,7 @@ use tokio_yamux::{Config, Session as YamuxSession};
 use crate::{
     HostSessionMessage, Router, SessionHandler, SignalInput, VideoCapabilities, YamuxTransport,
     proto,
-    websocket::{self, WebSocketIo},
+    socket::{self, WebSocketIo},
 };
 
 /// Connected native node.
@@ -41,7 +41,7 @@ impl NodeClient {
     where
         H: SessionHandler,
     {
-        let io = websocket::connect(address).await?;
+        let io = socket::connect(address).await?;
         let connection = YamuxSession::new_client(io, Config::default());
         let control = connection.control();
         let control_transport = YamuxTransport::new(control.clone());
@@ -95,18 +95,17 @@ async fn drive_connection<H>(mut connection: YamuxSession<WebSocketIo>, handler:
 where
     H: SessionHandler,
 {
-    let Router {
-        routes,
-        mut service,
-    } = Router::start::<proto::server::HostSessionServer<_>>(HostSessionService { handler }).await;
+    let Router { routes, mut task } =
+        Router::start::<proto::server::HostSessionServer<_>>(HostSessionService { handler }).await;
 
     loop {
         tokio::select! {
-            _ = &mut service => break,
+            _ = &mut task => break,
             stream = connection.next() => {
                 let Some(stream) = stream else {
                     break;
                 };
+
                 let Ok(stream) = stream else {
                     break;
                 };
@@ -146,10 +145,12 @@ impl proto::server::HostSessionServerHandler for HostSessionService {
                 let Ok(message) = message else {
                     break;
                 };
+
                 let Ok(HostSessionMessage::Signal(signal)) = HostSessionMessage::try_from(message)
                 else {
                     continue;
                 };
+
                 if sender.send(signal).await.is_err() {
                     break;
                 }

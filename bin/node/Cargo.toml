@@ -18,7 +18,7 @@ futures-util = { workspace = true }
 input = { workspace = true }
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
-rpc = { workspace = true }
+gateway = { workspace = true }
 streaming = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }

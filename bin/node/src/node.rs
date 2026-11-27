@@ -2,9 +2,9 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
 use futures_util::{StreamExt, stream::BoxStream};
-use rpc::{
-    RpcFault, Session as SessionConfig, SessionFuture, SessionHandler, SignalInput, SignalOutput,
-    VideoCapabilities, VideoCodec, VideoResolution, node::NodeClient,
+use gateway::{
+    GatewayFault, Session as SessionConfig, SessionFuture, SessionHandler, SignalInput,
+    SignalOutput, VideoCapabilities, VideoCodec, VideoResolution, node::NodeClient,
 };
 
 use streaming::codec::VideoCodecId;
@@ -116,12 +116,11 @@ impl SessionHandler for HostSessions {
             let (output, receiver) = futures_channel::mpsc::channel(32);
 
             Session::spawn(output, input, session, &config)
-                .map_err(|error| RpcFault::new(format!("{error:#}")))?;
+                .map_err(|error| GatewayFault::new(format!("{error:#}")))?;
 
-            Ok(
-                Box::pin(receiver.map(Ok)) as BoxStream<'static, Result<rpc::Signal, RpcFault>>
-                    as SignalOutput,
-            )
+            Ok(Box::pin(receiver.map(Ok))
+                as BoxStream<'static, Result<gateway::Signal, GatewayFault>>
+                as SignalOutput)
         })
     }
 }

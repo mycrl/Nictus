@@ -1,4 +1,4 @@
-import init, { Rpc as WasmRpc } from "./dist/index.js";
+import init, { Gateway as WasmGateway } from "./dist/index.js";
 
 /** Video codec accepted by a streaming profile. */
 export type VideoCodec = "h264" | "av1";
@@ -88,15 +88,15 @@ export interface SessionConnection {
 const SESSION_PREFIX = "nictus.session.";
 
 type WasmModule = {
-    Rpc: typeof WasmRpc;
+    Gateway: typeof WasmGateway;
     default: typeof init;
 };
 
 let modulePromise: Promise<WasmModule> | undefined;
 
 /** Browser facade; JavaScript owns WebSocket while WASM owns yamux. */
-class RpcClient {
-    private native?: WasmRpc;
+class GatewayClient {
+    private native?: WasmGateway;
     private connecting?: Promise<void>;
     private reconnectTimer?: number;
     private readonly nodeHandlers = new Set<(event: NodeEvent) => void>();
@@ -121,12 +121,9 @@ class RpcClient {
 
     /** Returns the latest JPEG snapshot uploaded by a node. */
     public async getSnapshot(nodeId: string): Promise<Uint8Array | undefined> {
-        const response = await fetch(
-            `/api/nodes/${encodeURIComponent(nodeId)}/snapshot`,
-            {
-                cache: "no-store",
-            },
-        );
+        const response = await fetch(`/api/nodes/${encodeURIComponent(nodeId)}/snapshot`, {
+            cache: "no-store",
+        });
         if (response.status === 404) {
             return undefined;
         }
@@ -163,9 +160,7 @@ class RpcClient {
                 new TransformStream({
                     flush: () => {
                         this.sessions.delete(response.session.id);
-                        sessionStorage.removeItem(
-                            `${SESSION_PREFIX}${response.session.id}`,
-                        );
+                        sessionStorage.removeItem(`${SESSION_PREFIX}${response.session.id}`);
                     },
                 }),
             ),
@@ -214,13 +209,13 @@ class RpcClient {
     private async connect(): Promise<void> {
         const bridge = new EventTarget();
         const socket = new WebSocket(
-            `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/rpc/ws`,
+            `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/client/stream`,
         );
         socket.binaryType = "arraybuffer";
 
         await new Promise<void>((resolve, reject) => {
             socket.addEventListener("open", () => resolve(), { once: true });
-            socket.addEventListener("error", () => reject(new Error("RPC WebSocket failed")), {
+            socket.addEventListener("error", () => reject(new Error("gateway WebSocket failed")), {
                 once: true,
             });
         });
@@ -244,16 +239,16 @@ class RpcClient {
             this.scheduleReconnect();
         });
 
-        this.native = await (await loadModule()).Rpc.connect(bridge);
+        this.native = await (await loadModule()).Gateway.connect(bridge);
         if (this.reconnectTimer !== undefined) {
             window.clearTimeout(this.reconnectTimer);
             this.reconnectTimer = undefined;
         }
     }
 
-    private client(): WasmRpc {
+    private client(): WasmGateway {
         if (!this.native) {
-            throw new Error("RPC client is not connected");
+            throw new Error("gateway client is not connected");
         }
 
         return this.native;
@@ -313,10 +308,7 @@ function pipeInput(input: ReadableStream<Signal>, target: EventTarget): void {
     })();
 }
 
-function outputStream(
-    target: EventTarget,
-    closeInput: () => void,
-): ReadableStream<Signal> {
+function outputStream(target: EventTarget, closeInput: () => void): ReadableStream<Signal> {
     return new ReadableStream<Signal>({
         start(controller) {
             const onSignal = (event: globalThis.Event) => {
@@ -344,11 +336,11 @@ function outputStream(
 async function loadModule(): Promise<WasmModule> {
     modulePromise ??= (async () => {
         await init();
-        return { Rpc: WasmRpc, default: init };
+        return { Gateway: WasmGateway, default: init };
     })();
 
     return modulePromise;
 }
 
 /** Global singleton used by every renderer service. */
-export const rpc = new RpcClient();
+export const gateway = new GatewayClient();

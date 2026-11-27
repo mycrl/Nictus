@@ -9,7 +9,7 @@
         "preview": "vite preview"
     },
     "dependencies": {
-        "@nictus/rpc": "0.1.0",
+        "@nictus/gateway": "0.1.0",
         "@msgpack/msgpack": "^3.1.3",
         "@tailwindcss/vite": "^4.3.5",
         "i18next": "^27.2.8",

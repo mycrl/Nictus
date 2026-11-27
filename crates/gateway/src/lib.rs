@@ -1,4 +1,4 @@
-//! Protobuf RPC used by Nictus nodes, the signaling server, and browsers.
+//! Gateway protocol used by Nictus nodes, the router, and browsers.
 //!
 //! Physical TCP and WebSocket connections use yamux. Every protorpc request
 //! gets its own yamux stream, and protorpc routes requests by protocol service
@@ -17,7 +17,7 @@ pub mod node;
 pub mod server;
 
 #[cfg(not(target_arch = "wasm32"))]
-mod websocket;
+mod socket;
 
 mod proto {
     #![allow(
@@ -29,13 +29,13 @@ mod proto {
         non_upper_case_globals
     )]
 
-    include!(concat!(env!("OUT_DIR"), "/nictus.rpc.rs"));
+    include!(concat!(env!("OUT_DIR"), "/nictus.gateway.rs"));
 }
 
-pub use protorpc;
+pub use protorpc::async_trait;
 
 #[cfg(target_arch = "wasm32")]
-pub use browser::Rpc;
+pub use browser::Gateway;
 
 #[cfg(not(target_arch = "wasm32"))]
 use futures_util::Stream;
@@ -66,7 +66,7 @@ use tokio_yamux::Control;
 #[cfg(not(target_arch = "wasm32"))]
 struct Router {
     routes: Arc<Routes>,
-    service: Pin<Box<dyn Future<Output = ()> + Send>>,
+    task: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -79,18 +79,18 @@ impl Router {
         let routes = Arc::new(Routes::new());
 
         let routes_ = routes.clone();
-        let mut service: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
+        let mut task: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
             routes_.start_service::<S>(context).await;
         });
 
         poll_fn(|ctx: &mut Context<'_>| {
-            let _ = service.as_mut().poll(ctx);
+            let _ = task.as_mut().poll(ctx);
 
             Poll::Ready(())
         })
         .await;
 
-        Self { routes, service }
+        Self { routes, task }
     }
 }
 
@@ -803,14 +803,14 @@ pub enum NodeOfflineReason {
     HeartbeatTimeout,
 }
 
-/// Error returned by an RPC operation or session stream.
+/// Error returned by a gateway operation or session stream.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RpcFault {
+pub struct GatewayFault {
     /// Human-readable failure reason.
     pub message: String,
 }
 
-impl RpcFault {
+impl GatewayFault {
     /// Creates one operation failure.
     pub fn new(message: impl Into<String>) -> Self {
         Self {
@@ -819,13 +819,13 @@ impl RpcFault {
     }
 }
 
-impl std::fmt::Display for RpcFault {
+impl std::fmt::Display for GatewayFault {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.message)
     }
 }
 
-impl std::error::Error for RpcFault {}
+impl std::error::Error for GatewayFault {}
 
 /// Boxed signals written into a session.
 ///
@@ -835,12 +835,12 @@ pub type SignalInput = Pin<Box<dyn Stream<Item = Signal> + Send + 'static>>;
 
 /// Boxed signals read from a session.
 #[cfg(not(target_arch = "wasm32"))]
-pub type SignalOutput = Pin<Box<dyn Stream<Item = Result<Signal, RpcFault>> + Send + 'static>>;
+pub type SignalOutput = Pin<Box<dyn Stream<Item = Result<Signal, GatewayFault>> + Send + 'static>>;
 
 /// Output future returned by a node [`SessionHandler`].
 #[cfg(not(target_arch = "wasm32"))]
 pub type SessionFuture =
-    Pin<Box<dyn std::future::Future<Output = Result<SignalOutput, RpcFault>> + Send + 'static>>;
+    Pin<Box<dyn std::future::Future<Output = Result<SignalOutput, GatewayFault>> + Send + 'static>>;
 
 /// Node-side handler for one bidirectional session stream.
 ///

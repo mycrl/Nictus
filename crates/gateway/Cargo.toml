@@ -1,9 +1,9 @@
 [package]
-name = "nictus-rpc"
+name = "nictus-gateway"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Protobuf RPC protocol for Nictus"
+description = "Gateway protocol for Nictus"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

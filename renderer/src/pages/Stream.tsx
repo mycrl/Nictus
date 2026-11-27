@@ -2,17 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router-dom";
 
-import type { Session } from "@nictus/rpc";
+import type { Session } from "@nictus/gateway";
 import { LanguageSwitcher } from "../components/LanguageSwitcher";
 import { StreamControls } from "../components/StreamControls";
 import { StreamStatsOverlay, type StatsMode } from "../components/StreamStats";
-import { api } from "../services/api";
+import { gatewayClient } from "../services/gateway";
 import { SignalingService } from "../services/signaling";
-import {
-    RtcService,
-    type MouseMode,
-    type StreamStats,
-} from "../services/streaming";
+import { RtcService, type MouseMode, type StreamStats } from "../services/streaming";
 
 export default function StreamPage() {
     const { t } = useTranslation();
@@ -23,8 +19,7 @@ export default function StreamPage() {
     const [session, setSession] = useState<Session>();
     const [error, setError] = useState<string>();
     const [stats, setStats] = useState<StreamStats>();
-    const [connectionState, setConnectionState] =
-        useState<RTCPeerConnectionState>("new");
+    const [connectionState, setConnectionState] = useState<RTCPeerConnectionState>("new");
     const [statsMode, setStatsMode] = useState<StatsMode>("compact");
     const [controlEnabled, setControlEnabled] = useState(false);
     const [mouseMode, setMouseMode] = useState<MouseMode>("absolute");
@@ -37,7 +32,7 @@ export default function StreamPage() {
         }
 
         try {
-            setSession(api.getSession(sessionId));
+            setSession(gatewayClient.getSession(sessionId));
             setError(undefined);
         } catch (reason) {
             setError(String(reason));

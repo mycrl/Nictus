@@ -91,9 +91,7 @@ export function StreamControls({
                 <div
                     className={`absolute flex max-w-[calc(100vw-24px)] items-stretch gap-1 overflow-x-auto border border-white/10 bg-black/70 p-1 shadow-2xl backdrop-blur-md ${
                         position.y < 80 ? "top-[calc(100%+8px)]" : "bottom-[calc(100%+8px)]"
-                    } ${
-                        position.x > window.innerWidth - 440 ? "right-0" : "left-0"
-                    }`}
+                    } ${position.x > window.innerWidth - 440 ? "right-0" : "left-0"}`}
                 >
                     <ToolButton
                         active={statsMode !== "off"}
@@ -247,9 +245,7 @@ function ToolButton({
             <span className='block text-[8px] tracking-[0.12em] text-zinc-500 uppercase'>
                 {label}
             </span>
-            <span className='mt-0.5 block text-[10px] font-semibold text-zinc-200'>
-                {value}
-            </span>
+            <span className='mt-0.5 block text-[10px] font-semibold text-zinc-200'>{value}</span>
         </button>
     );
 }
@@ -303,17 +299,11 @@ function clampPosition(position: Position): Position {
     return {
         x: Math.min(
             Math.max(position.x, VIEWPORT_MARGIN),
-            Math.max(
-                VIEWPORT_MARGIN,
-                window.innerWidth - BUTTON_SIZE - VIEWPORT_MARGIN,
-            ),
+            Math.max(VIEWPORT_MARGIN, window.innerWidth - BUTTON_SIZE - VIEWPORT_MARGIN),
         ),
         y: Math.min(
             Math.max(position.y, VIEWPORT_MARGIN),
-            Math.max(
-                VIEWPORT_MARGIN,
-                window.innerHeight - BUTTON_SIZE - VIEWPORT_MARGIN,
-            ),
+            Math.max(VIEWPORT_MARGIN, window.innerHeight - BUTTON_SIZE - VIEWPORT_MARGIN),
         ),
     };
 }

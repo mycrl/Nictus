@@ -1,5 +1,9 @@
 import { InputService } from "./input";
-import type { IceCandidate as IceCandidatePayload, IceServer, SdpDescription } from "@nictus/rpc";
+import type {
+    IceCandidate as IceCandidatePayload,
+    IceServer,
+    SdpDescription,
+} from "@nictus/gateway";
 import type { SignalingService } from "./signaling";
 
 export interface RtcServiceOptions {

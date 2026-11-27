@@ -1,12 +1,12 @@
 import {
-    rpc,
+    gateway,
     type NodeEvent,
     type Session,
     type SessionParams,
     type Signal,
-} from "@nictus/rpc";
+} from "@nictus/gateway";
 
-interface RendererApi {
+interface GatewayClientApi {
     onNodesEvent(handler: (event: NodeEvent) => void): () => void;
     getSnapshot(nodeId: string): Promise<Uint8Array | undefined>;
     openSession(params: SessionParams): Promise<Session>;
@@ -22,29 +22,29 @@ interface RendererApi {
 
 const writers = new Map<string, WritableStreamDefaultWriter<Signal>>();
 
-export const api: RendererApi = {
+export const gatewayClient: GatewayClientApi = {
     onNodesEvent(handler) {
-        return rpc.onNodesEvent(handler);
+        return gateway.onNodesEvent(handler);
     },
 
     getSnapshot(nodeId) {
-        return rpc.getSnapshot(nodeId);
+        return gateway.getSnapshot(nodeId);
     },
 
     async openSession(params) {
         const input = new TransformStream<Signal, Signal>();
-        const connection = await rpc.onSession(params, input.readable);
+        const connection = await gateway.onSession(params, input.readable);
         writers.set(connection.session.id, input.writable.getWriter());
 
         return connection.session;
     },
 
     getSession(sessionId) {
-        return rpc.getSession(sessionId);
+        return gateway.getSession(sessionId);
     },
 
     watchSession(sessionId, handler, closed) {
-        const connection = rpc.getSessionConnection(sessionId);
+        const connection = gateway.getSessionConnection(sessionId);
         if (!connection) {
             closed();
 

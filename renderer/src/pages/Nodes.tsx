@@ -8,9 +8,9 @@ import {
     type VideoCodec,
     type VideoResolution,
     type VideoSettings,
-} from "@nictus/rpc";
+} from "@nictus/gateway";
 import { LanguageSwitcher } from "../components/LanguageSwitcher";
-import { api } from "../services/api";
+import { gatewayClient } from "../services/gateway";
 
 const fieldClass =
     "h-8 min-w-0 border border-zinc-800 bg-zinc-950 px-2 font-mono text-[11px] text-zinc-200 outline-none transition-colors focus:border-amber-400 disabled:cursor-not-allowed disabled:text-zinc-600";
@@ -45,7 +45,7 @@ export default function NodesPage() {
 
         const refreshSnapshot = async (nodeId: string) => {
             try {
-                const snapshot = await api.getSnapshot(nodeId);
+                const snapshot = await gatewayClient.getSnapshot(nodeId);
                 if (!active || !snapshot) {
                     return;
                 }
@@ -107,7 +107,7 @@ export default function NodesPage() {
                 void refreshSnapshot(event.value.node);
             }
         };
-        const unsubscribe = api.onNodesEvent(handle);
+        const unsubscribe = gatewayClient.onNodesEvent(handle);
 
         return () => {
             active = false;
@@ -125,7 +125,7 @@ export default function NodesPage() {
         setError(undefined);
 
         try {
-            const session = await api.openSession({
+            const session = await gatewayClient.openSession({
                 node: node.id,
                 settings,
             });
@@ -156,7 +156,7 @@ export default function NodesPage() {
                     </div>
 
                     <div className='flex items-center gap-4 text-[10px] tracking-[0.12em] text-zinc-500 uppercase'>
-                        <span className='text-emerald-400'>{t("nodes.liveRpc")}</span>
+                        <span className='text-emerald-400'>{t("nodes.liveGateway")}</span>
                         <span className='hidden sm:inline'>
                             {t("nodes.metric.sync")} {syncTime}
                         </span>
@@ -181,9 +181,7 @@ export default function NodesPage() {
                     ) : nodes.length === 0 && !error ? (
                         <div className='px-4 py-10 sm:px-6'>
                             <div className='text-sm text-zinc-300'>{t("nodes.noSystems")}</div>
-                            <p className='mt-1 text-xs text-zinc-500'>
-                                {t("nodes.noLiveNodes")}
-                            </p>
+                            <p className='mt-1 text-xs text-zinc-500'>{t("nodes.noLiveNodes")}</p>
                         </div>
                     ) : (
                         <div className='divide-y divide-zinc-800/80'>
@@ -293,8 +291,7 @@ function NodeRow({ node, snapshot, connecting, onConnect }: NodeRowProps) {
                         </span>
                         <span>
                             {t("nodes.resolution")}:{" "}
-                            {node.capabilities.resolutions.map(formatResolution).join(" / ") ||
-                                "—"}
+                            {node.capabilities.resolutions.map(formatResolution).join(" / ") || "—"}
                         </span>
                         <span>
                             {t("nodes.frameRate")}:{" "}
@@ -330,9 +327,7 @@ function NodeRow({ node, snapshot, connecting, onConnect }: NodeRowProps) {
                         aria-label={t("nodes.resolution")}
                         className={`${fieldClass} w-28`}
                         value={
-                            node.capabilities.resolutions.length > 0
-                                ? selectedResolutionIndex
-                                : ""
+                            node.capabilities.resolutions.length > 0 ? selectedResolutionIndex : ""
                         }
                         disabled={node.capabilities.resolutions.length === 0}
                         onChange={(event) => setResolutionIndex(Number(event.target.value))}

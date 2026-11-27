@@ -1,19 +1,12 @@
 mod service;
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::Result;
-use axum::{
-    Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderValue, StatusCode, header},
-    response::IntoResponse,
-    routing::{get, get_service},
-};
+use axum::{Router, routing::get_service};
 
 use clap::Parser;
-use rpc::{RTCIceServer, server::RpcServer};
+use gateway::{RTCIceServer, server::GatewayServer};
 use tokio::net::TcpListener;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing_subscriber::EnvFilter;
@@ -22,9 +15,9 @@ use crate::service::Service;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "server",
+    name = "router",
     version,
-    about = "Nictus browser and signaling server"
+    about = "Nictus HTTP, WebSocket, and gateway router"
 )]
 struct Args {
     /// HTTP listen address.
@@ -40,7 +33,7 @@ struct Args {
     ice_servers: String,
 
     /// Tracing filter.
-    #[arg(long, default_value = "server=info")]
+    #[arg(long, default_value = "router=info")]
     log_filter: String,
 
     /// Seconds before an inactive node leaves discovery.
@@ -62,60 +55,14 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::new(args.log_filter))
         .init();
 
-    let service = Arc::new(Service::new(
+    let gateway = GatewayServer::new(Service::new(
         ice_servers,
         Duration::from_secs(args.node_timeout),
     ));
 
-    let rpc = RpcServer::from_shared(service.clone());
-
     let index_service = ServeFile::new(args.browser_dir.join("index.html"));
     let app = Router::new()
-        .route("/rpc/ws", rpc.websocket_handler())
-        .route("/node/ws", rpc.node_websocket_handler())
-        .route(
-            "/api/nodes/{node}/snapshot",
-            get(
-                |Path(node): Path<String>, State(service): State<Arc<Service>>| async move {
-                    let Some(snapshot) = service.cached_snapshot(&node) else {
-                        return StatusCode::NOT_FOUND.into_response();
-                    };
-
-                    let mut response = snapshot.jpeg.into_response();
-
-                    response
-                        .headers_mut()
-                        .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
-
-                    response
-                        .headers_mut()
-                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-
-                    if let Ok(revision) = HeaderValue::from_str(&snapshot.revision.to_string()) {
-                        response
-                            .headers_mut()
-                            .insert("x-snapshot-revision", revision);
-                    }
-
-                    response
-                },
-            )
-            .post(
-                |Path(node): Path<String>, State(service): State<Arc<Service>>, jpeg: Bytes| async move {
-                    if jpeg.is_empty() {
-                        return StatusCode::BAD_REQUEST.into_response();
-                    }
-
-                    if service.store_snapshot(&node, jpeg).is_some() {
-                        StatusCode::NO_CONTENT.into_response()
-                    } else {
-                        StatusCode::NOT_FOUND.into_response()
-                    }
-                },
-            )
-            .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
-            .with_state(service),
-        )
+        .nest("/api", gateway.create_router())
         .route("/", get_service(index_service.clone()))
         .route("/stream/{*session}", get_service(index_service))
         .nest_service("/assets", ServeDir::new(args.browser_dir.join("assets")));
@@ -127,7 +74,7 @@ async fn main() -> Result<()> {
     tokio::select! {
         result = axum::serve(listener, app)
             .with_graceful_shutdown(shutdown_signal()) => result.map_err(Into::into),
-        result = rpc.run() => result,
+        result = gateway.run() => result,
     }
 }
 

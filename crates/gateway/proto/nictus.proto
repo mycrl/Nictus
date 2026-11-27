@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package nictus.rpc;
+package nictus.gateway;
 
 enum VideoCodec {
     VIDEO_CODEC_H264 = 0;

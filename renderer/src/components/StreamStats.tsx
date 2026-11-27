@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 
-import type { Session } from "@nictus/rpc";
+import type { Session } from "@nictus/gateway";
 import type { StreamStats } from "../services/streaming";
 
 export type StatsMode = "off" | "compact" | "full";
@@ -80,15 +80,7 @@ export function StreamStatsOverlay({
     );
 }
 
-function StatusItem({
-    label,
-    value,
-    active,
-}: {
-    label: string;
-    value: string;
-    active?: string;
-}) {
+function StatusItem({ label, value, active }: { label: string; value: string; active?: string }) {
     return (
         <span className='flex items-center gap-1.5 whitespace-nowrap'>
             {active && <span className={`h-1.5 w-1.5 ${active}`} />}

@@ -15,13 +15,13 @@ pub struct Server {
     /// Heartbeat interval in seconds.
     #[serde(default = "Server::default_heartbeat")]
     pub heartbeat_seconds: u64,
-    /// Reconnect delay after the server RPC connection fails.
+    /// Reconnect delay after the gateway connection fails.
     #[serde(default = "Server::default_reconnect")]
     pub reconnect_seconds: u64,
 }
 
 impl Server {
-    /// Converts the router base URL into the node RPC WebSocket URL.
+    /// Converts the router base URL into the node gateway WebSocket URL.
     pub fn websocket_url(&self) -> Result<String> {
         let mut url = Url::parse(self.address.trim())
             .context("server.address must be a valid HTTP or HTTPS URL")?;
@@ -33,7 +33,7 @@ impl Server {
 
         url.set_scheme(scheme)
             .map_err(|_| anyhow::anyhow!("failed to derive WebSocket scheme"))?;
-        url.set_path("/node/ws");
+        url.set_path("/api/node/stream");
         url.set_query(None);
         url.set_fragment(None);
 
@@ -178,7 +178,7 @@ impl Default for Streaming {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
-    /// RPC server connection.
+    /// Gateway router connection.
     pub server: Server,
     /// Screen capture settings.
     pub capture: Capture,

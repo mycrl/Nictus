@@ -5,13 +5,13 @@ use std::{
 };
 
 use axum::body::Bytes;
-use parking_lot::RwLock;
-use rpc::{
-    Node, NodeEvent, NodeOfflineReason, RTCIceServer, RpcFault, Session, SessionParams,
+use gateway::{
+    GatewayFault, Node, NodeEvent, NodeOfflineReason, RTCIceServer, Session, SessionParams,
     VideoCapabilities,
-    server::{Backend, NodeTransport},
+    server::{CachedSnapshot, NodeTransport},
 };
 
+use parking_lot::RwLock;
 use tokio::sync::mpsc::UnboundedSender;
 use uuid::Uuid;
 
@@ -35,19 +35,11 @@ struct Registry {
     sessions: HashMap<String, String>,
 }
 
-/// In-memory RPC and streaming backend.
+/// In-memory gateway and streaming backend.
 pub struct Service {
     registry: Arc<RwLock<Registry>>,
     ice_servers: Arc<[RTCIceServer]>,
     node_timeout: Duration,
-}
-
-/// One immutable cached preview revision.
-pub struct CachedSnapshot {
-    /// JPEG bytes uploaded by the node.
-    pub jpeg: Bytes,
-    /// Monotonic revision assigned by the router.
-    pub revision: u64,
 }
 
 impl Service {
@@ -74,58 +66,31 @@ impl Service {
             let _ = browser.output.send(event.clone());
         }
     }
-
-    /// Returns the latest cached preview for one node.
-    pub fn cached_snapshot(&self, node: &str) -> Option<CachedSnapshot> {
-        self.registry.read().nodes.get(node).and_then(|node| {
-            node.snapshot.as_ref().map(|jpeg| CachedSnapshot {
-                jpeg: jpeg.clone(),
-                revision: node.snapshot_revision,
-            })
-        })
-    }
-
-    /// Stores one uploaded preview and returns its new revision.
-    pub fn store_snapshot(&self, node: &str, jpeg: Bytes) -> Option<u64> {
-        let revision = {
-            let mut registry = self.registry.write();
-            let entry = registry.nodes.get_mut(node)?;
-            entry.last_seen = Instant::now();
-            entry.snapshot = Some(jpeg);
-            entry.snapshot_revision += 1;
-            entry.snapshot_revision
-        };
-
-        self.broadcast(NodeEvent::SnapshotUpdated {
-            node: node.to_owned(),
-            revision,
-        });
-
-        Some(revision)
-    }
 }
 
-#[rpc::protorpc::async_trait]
-impl Backend for Service {
+#[gateway::async_trait]
+impl gateway::server::Service for Service {
     async fn register(
         &self,
         name: String,
         capabilities: VideoCapabilities,
-    ) -> Result<String, RpcFault> {
+    ) -> Result<String, GatewayFault> {
         if name.trim().is_empty() {
-            return Err(RpcFault::new("node name must not be empty"));
+            return Err(GatewayFault::new("node name must not be empty"));
         }
 
         if capabilities.codecs.is_empty() {
-            return Err(RpcFault::new("at least one encoder codec is required"));
+            return Err(GatewayFault::new("at least one encoder codec is required"));
         }
 
         if capabilities.resolutions.is_empty() {
-            return Err(RpcFault::new("at least one output resolution is required"));
+            return Err(GatewayFault::new(
+                "at least one output resolution is required",
+            ));
         }
 
         if capabilities.frame_rates.is_empty() {
-            return Err(RpcFault::new("at least one frame rate is required"));
+            return Err(GatewayFault::new("at least one frame rate is required"));
         }
 
         let node_id = Uuid::new_v4().to_string();
@@ -144,19 +109,48 @@ impl Backend for Service {
         Ok(node_id)
     }
 
-    async fn heartbeat(&self, node: String) -> Result<(), RpcFault> {
+    async fn heartbeat(&self, node: String) -> Result<(), GatewayFault> {
         let mut registry = self.registry.write();
         let entry = registry
             .nodes
             .get_mut(&node)
-            .ok_or_else(|| RpcFault::new("node not found"))?;
+            .ok_or_else(|| GatewayFault::new("node not found"))?;
 
         entry.last_seen = Instant::now();
 
         Ok(())
     }
 
-    async fn nodes(&self) -> Result<Vec<Node>, RpcFault> {
+    /// Returns the latest cached preview for one node.
+    async fn get_snapshot(&self, node: &str) -> Option<CachedSnapshot> {
+        self.registry.read().nodes.get(node).and_then(|node| {
+            node.snapshot.as_ref().map(|jpeg| CachedSnapshot {
+                jpeg: jpeg.clone(),
+                revision: node.snapshot_revision,
+            })
+        })
+    }
+
+    /// Stores one uploaded preview and returns its new revision.
+    async fn set_snapshot(&self, node: &str, jpeg: Bytes) -> Option<u64> {
+        let revision = {
+            let mut registry = self.registry.write();
+            let entry = registry.nodes.get_mut(node)?;
+            entry.last_seen = Instant::now();
+            entry.snapshot = Some(jpeg);
+            entry.snapshot_revision += 1;
+            entry.snapshot_revision
+        };
+
+        self.broadcast(NodeEvent::SnapshotUpdated {
+            node: node.to_owned(),
+            revision,
+        });
+
+        Some(revision)
+    }
+
+    async fn nodes(&self) -> Result<Vec<Node>, GatewayFault> {
         let registry = self.registry.read();
         let mut nodes = registry
             .nodes
@@ -170,13 +164,17 @@ impl Backend for Service {
         Ok(nodes)
     }
 
-    async fn attach_node(&self, node: String, transport: NodeTransport) -> Result<(), RpcFault> {
+    async fn attach_node(
+        &self,
+        node: String,
+        transport: NodeTransport,
+    ) -> Result<(), GatewayFault> {
         let public = {
             let mut registry = self.registry.write();
             let entry = registry
                 .nodes
                 .get_mut(&node)
-                .ok_or_else(|| RpcFault::new("node not found"))?;
+                .ok_or_else(|| GatewayFault::new("node not found"))?;
 
             entry.transport = Some(transport);
 
@@ -202,7 +200,7 @@ impl Backend for Service {
         &self,
         id: u64,
         output: UnboundedSender<NodeEvent>,
-    ) -> Result<(), RpcFault> {
+    ) -> Result<(), GatewayFault> {
         self.registry
             .write()
             .browsers
@@ -218,18 +216,18 @@ impl Backend for Service {
     async fn open_session(
         &self,
         params: SessionParams,
-    ) -> Result<(Session, NodeTransport), RpcFault> {
+    ) -> Result<(Session, NodeTransport), GatewayFault> {
         {
             if params.settings.fps == 0 {
-                return Err(RpcFault::new("frame rate must be greater than zero"));
+                return Err(GatewayFault::new("frame rate must be greater than zero"));
             }
 
             if params.settings.bitrate_kbps == 0 {
-                return Err(RpcFault::new("bitrate must be greater than zero"));
+                return Err(GatewayFault::new("bitrate must be greater than zero"));
             }
 
             if params.settings.resolution.width == 0 || params.settings.resolution.height == 0 {
-                return Err(RpcFault::new("resolution must be greater than zero"));
+                return Err(GatewayFault::new("resolution must be greater than zero"));
             }
         }
 
@@ -237,15 +235,15 @@ impl Backend for Service {
         let node = registry
             .nodes
             .get(&params.node)
-            .ok_or_else(|| RpcFault::new("node not found"))?;
+            .ok_or_else(|| GatewayFault::new("node not found"))?;
 
         let transport = node
             .transport
             .clone()
-            .ok_or_else(|| RpcFault::new("node transport is not attached"))?;
+            .ok_or_else(|| GatewayFault::new("node transport is not attached"))?;
 
         if !node.capabilities.codecs.contains(&params.settings.codec) {
-            return Err(RpcFault::new("codec is not supported by this node"));
+            return Err(GatewayFault::new("codec is not supported by this node"));
         }
 
         if !node
@@ -253,11 +251,15 @@ impl Backend for Service {
             .resolutions
             .contains(&params.settings.resolution)
         {
-            return Err(RpcFault::new("resolution is not supported by this node"));
+            return Err(GatewayFault::new(
+                "resolution is not supported by this node",
+            ));
         }
 
         if !node.capabilities.frame_rates.contains(&params.settings.fps) {
-            return Err(RpcFault::new("frame rate is not supported by this node"));
+            return Err(GatewayFault::new(
+                "frame rate is not supported by this node",
+            ));
         }
 
         let session = Session {

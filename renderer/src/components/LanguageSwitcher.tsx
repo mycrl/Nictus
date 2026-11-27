@@ -1,10 +1,6 @@
 import { useTranslation } from "react-i18next";
 
-import {
-    setLanguage,
-    supportedLanguages,
-    type SupportedLanguage,
-} from "../i18n";
+import { setLanguage, supportedLanguages, type SupportedLanguage } from "../i18n";
 
 export function LanguageSwitcher({ compact = false }: { compact?: boolean }) {
     const { i18n, t } = useTranslation();

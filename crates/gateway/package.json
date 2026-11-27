@@ -1,5 +1,5 @@
 {
-    "name": "@nictus/rpc",
+    "name": "@nictus/gateway",
     "private": true,
     "version": "0.1.0",
     "type": "module",

@@ -15,14 +15,14 @@ use capture::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use input::{Input, InputMessage};
-use parking_lot::Mutex;
-use rpc::{
+use gateway::{
     RTCIceCandidate as RpcIceCandidate, RTCSessionDescription as RpcSessionDescription,
     RTCSessionDescriptionType as RpcSessionDescriptionType, Session as SessionConfig, Signal,
     SignalInput, VideoCodec as RpcVideoCodec, VideoSettings as RpcVideoSettings,
 };
 
+use input::{Input, InputMessage};
+use parking_lot::Mutex;
 use streaming::{
     VideoSettings,
     channel::{RTCDataChannel, Sink, SinkListener},

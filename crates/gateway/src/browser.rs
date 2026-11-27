@@ -1,4 +1,4 @@
-//! Browser WebAssembly client over a JavaScript-owned WebSocket byte bridge.
+//! Browser WebAssembly gateway client over a JavaScript-owned WebSocket bridge.
 
 use std::{
     pin::Pin,
@@ -19,18 +19,18 @@ use crate::{
     BrowserSessionMessage, SessionParams, SessionServerMessage, Signal, YamuxTransport, proto,
 };
 
-/// Browser RPC client backed by yamux over a WebSocket byte bridge.
+/// Browser gateway client backed by yamux over a WebSocket byte bridge.
 #[wasm_bindgen]
-pub struct Rpc {
+pub struct Gateway {
     client: proto::client::BrowserControlClient<YamuxTransport>,
     target: EventTarget,
     _listener: Closure<dyn FnMut(Event)>,
 }
 
 #[wasm_bindgen]
-impl Rpc {
-    /// Connects the RPC transport and starts node discovery.
-    pub async fn connect(target: EventTarget) -> Result<Rpc, JsValue> {
+impl Gateway {
+    /// Connects the gateway transport and starts node discovery.
+    pub async fn connect(target: EventTarget) -> Result<Gateway, JsValue> {
         let (input, input_receiver) = tokio::sync::mpsc::unbounded_channel();
 
         let listener = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
@@ -146,6 +146,7 @@ impl Rpc {
             let Some(event) = event.dyn_ref::<CustomEvent>() else {
                 return;
             };
+
             if let Ok(signal) = serde_wasm_bindgen::from_value::<Signal>(event.detail()) {
                 let _ = input_sender.send(SessionInput::Signal(signal));
             }
@@ -174,7 +175,7 @@ impl Rpc {
     }
 }
 
-impl Drop for Rpc {
+impl Drop for Gateway {
     fn drop(&mut self) {
         let _ = self.target.remove_event_listener_with_callback(
             "message",
@@ -237,6 +238,7 @@ async fn run_session(
         else {
             continue;
         };
+
         let Ok(detail) = serde_wasm_bindgen::to_value(&signal) else {
             continue;
         };
@@ -279,9 +281,7 @@ impl AsyncRead for EventIo {
     ) -> Poll<std::io::Result<()>> {
         if self.offset < self.buffer.len() {
             let count = (self.buffer.len() - self.offset).min(buffer.remaining());
-
             buffer.put_slice(&self.buffer[self.offset..self.offset + count]);
-
             self.offset += count;
 
             return Poll::Ready(Ok(()));
