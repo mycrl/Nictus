@@ -5,57 +5,30 @@
 
 #![cfg(windows)]
 
-pub mod audio;
+mod audio;
 mod video;
 
-pub use audio::{
-    AudioCapture,
-    AudioCaptureError,
-    AudioCaptureOptions,
-    AudioDeviceInfo,
-    AudioFrame,
-    AudioSink,
-    list_audio_devices,
+pub use self::{
+    audio::{
+        AudioCapture, AudioCaptureError, AudioCaptureOptions, AudioDeviceInfo, AudioFrame,
+        AudioSink, list_audio_devices,
+    },
+    video::{
+        Capture, CaptureOptions, CaptureOutput, CapturedFrame, CapturedPixelFormat, FrameLease,
+        FrameSink, MonitorId, MonitorInfo, ScalingMode, VideoOutput, list_monitors,
+    },
 };
-pub use video::{
-    Capture,
-    CaptureOptions,
-    CaptureOutput,
-    CapturedFrame,
-    CapturedPixelFormat,
-    FrameLease,
-    FrameSink,
-    MonitorId,
-    MonitorInfo,
-    ScalingMode,
-    VideoOutput,
-    list_monitors,
-};
+
 pub use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device,
-    ID3D11DeviceContext,
-    ID3D11Texture2D,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
+
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB,
-    BITMAPINFO,
-    BITMAPINFOHEADER,
-    BitBlt,
-    CAPTUREBLT,
-    CreateCompatibleBitmap,
-    CreateCompatibleDC,
-    DIB_RGB_COLORS,
-    DeleteDC,
-    DeleteObject,
-    GetDC,
-    GetDIBits,
-    GetMonitorInfoW,
-    HMONITOR,
-    MONITORINFO,
-    ReleaseDC,
-    SRCCOPY,
-    SelectObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
+    CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW,
+    HMONITOR, MONITORINFO, ReleaseDC, SRCCOPY, SelectObject,
 };
+
 #[cfg(windows)]
 use windows::Win32::{
     Foundation::S_FALSE,
@@ -158,6 +131,7 @@ pub fn snapshot(monitor: MonitorId) -> Result<Snapshot> {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..MONITORINFO::default()
     };
+
     let success = unsafe { GetMonitorInfoW(HMONITOR(monitor.raw_hmonitor()), &mut monitor_info) };
     if !success.as_bool() {
         return Err(CaptureError::Snapshot("GetMonitorInfoW failed".to_owned()));
@@ -184,6 +158,7 @@ pub fn snapshot(monitor: MonitorId) -> Result<Snapshot> {
         unsafe {
             ReleaseDC(None, screen);
         }
+
         return Err(CaptureError::Snapshot(
             "CreateCompatibleDC failed".to_owned(),
         ));
@@ -195,6 +170,7 @@ pub fn snapshot(monitor: MonitorId) -> Result<Snapshot> {
             let _ = DeleteDC(memory);
             ReleaseDC(None, screen);
         }
+
         return Err(CaptureError::Snapshot(
             "CreateCompatibleBitmap failed".to_owned(),
         ));
@@ -207,6 +183,7 @@ pub fn snapshot(monitor: MonitorId) -> Result<Snapshot> {
             let _ = DeleteDC(memory);
             ReleaseDC(None, screen);
         }
+
         return Err(CaptureError::Snapshot("SelectObject failed".to_owned()));
     }
 
@@ -222,8 +199,10 @@ pub fn snapshot(monitor: MonitorId) -> Result<Snapshot> {
 
     unsafe {
         SelectObject(memory, previous);
+
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(memory);
+
         ReleaseDC(None, screen);
     }
 
@@ -258,10 +237,12 @@ fn copy_display_to_bgra(
         .ok()
         .and_then(|width| width.checked_mul(4))
         .ok_or_else(|| CaptureError::Snapshot("snapshot row size overflow".to_owned()))?;
+
     let capacity = usize::try_from(stride)
         .ok()
         .and_then(|stride| stride.checked_mul(height as usize))
         .ok_or_else(|| CaptureError::Snapshot("snapshot size overflow".to_owned()))?;
+
     let mut pixels = vec![0; capacity];
     let mut bitmap_info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -276,6 +257,7 @@ fn copy_display_to_bgra(
         },
         ..BITMAPINFO::default()
     };
+
     let lines = unsafe {
         GetDIBits(
             memory,
@@ -287,6 +269,7 @@ fn copy_display_to_bgra(
             DIB_RGB_COLORS,
         )
     };
+
     if lines == 0 {
         return Err(CaptureError::Snapshot("GetDIBits failed".to_owned()));
     }

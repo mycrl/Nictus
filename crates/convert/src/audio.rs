@@ -95,6 +95,7 @@ impl AudioConverter {
                 &mut raw,
             )
         };
+
         if status != 0 {
             return Err(AudioError::Create);
         }
@@ -131,6 +132,7 @@ impl AudioConverter {
             callback: &mut callback,
             output_channels: self.output_channels,
         };
+
         let status = unsafe {
             crate::sys::audio_converter_process(
                 self.raw.as_ptr(),
@@ -213,6 +215,7 @@ mod tests {
                     true
                 })
                 .unwrap();
+
             assert_eq!(result, ProcessResult::Continue);
         }
 

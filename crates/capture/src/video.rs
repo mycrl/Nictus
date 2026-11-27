@@ -13,42 +13,30 @@ use convert::Converter;
 use windows::{
     Win32::Graphics::{
         Direct3D11::{
-            D3D11_BIND_RENDER_TARGET,
-            D3D11_BIND_SHADER_RESOURCE,
-            D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
-            D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
-            D3D11_TEXTURE2D_DESC,
-            D3D11_USAGE_DEFAULT,
-            ID3D11Device,
-            ID3D11DeviceContext,
+            D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+            D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext,
             ID3D11Texture2D,
         },
         Dxgi::{
             Common::{
-                DXGI_FORMAT,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_FORMAT_NV12,
-                DXGI_FORMAT_R8G8B8A8_UNORM,
-                DXGI_SAMPLE_DESC,
+                DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
+                DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
             },
             IDXGIKeyedMutex,
         },
     },
     core::Interface,
 };
+
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
     frame::Frame,
     graphics_capture_api::InternalCaptureControl,
     monitor::Monitor,
     settings::{
-        ColorFormat,
-        CursorCaptureSettings,
-        DirtyRegionSettings,
-        DrawBorderSettings,
-        MinimumUpdateIntervalSettings,
-        SecondaryWindowSettings,
-        Settings,
+        ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+        MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
     },
 };
 

@@ -79,6 +79,7 @@ impl Converter {
         let status = unsafe {
             crate::sys::plx_converter_create(device.as_raw(), std::ptr::from_mut(&mut raw))
         };
+
         if status != 0 {
             return Err(Error::Create(Self::status_message(status)));
         }

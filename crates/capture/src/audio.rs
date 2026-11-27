@@ -7,10 +7,7 @@ use std::{
 
 use convert::{AudioConverter, ProcessResult};
 use cpal::{
-    Data,
-    SampleFormat,
-    Stream,
-    StreamConfig,
+    Data, SampleFormat, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 
@@ -83,11 +80,13 @@ impl AudioCaptureOptions {
                 "sample_rate must be positive",
             ));
         }
+
         if self.channels == 0 {
             return Err(AudioCaptureError::InvalidOptions(
                 "channels must be positive",
             ));
         }
+
         if self.frame_duration_ms == 0 {
             return Err(AudioCaptureError::InvalidOptions(
                 "frame_duration_ms must be positive",
@@ -436,7 +435,9 @@ fn write_f32_samples(data: &Data, format: SampleFormat, output: &mut Vec<f32>) -
             let Some(samples) = data.as_slice::<f32>() else {
                 return false;
             };
+
             output.extend_from_slice(samples);
+
             true
         }
         SampleFormat::F64 => extend_samples(data, output, |value: f64| value as f32),
@@ -459,6 +460,7 @@ where
     };
 
     output.extend(samples.iter().copied().map(convert));
+
     true
 }
 
