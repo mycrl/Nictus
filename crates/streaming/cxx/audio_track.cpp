@@ -289,3 +289,8 @@ void IAudioTrackSource::OnData(IAudioFrame *frame)
         sink->OnData(frame->data, 16, frame->sample_rate, frame->channels, frame->frames, frame->timestamp);
     }
 }
+
+void rtc_free_audio_frame(IAudioFrame *frame)
+{
+    delete frame;
+}

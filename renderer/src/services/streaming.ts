@@ -95,7 +95,7 @@ export class RtcService {
         this.pc.addEventListener("track", (event) => {
             const receiver = event.receiver as LowLatencyReceiver;
             receiver.jitterBufferTarget = 0;
-            receiver.playoutDelayHint = 0.03;
+            receiver.playoutDelayHint = 0;
             const stream = event.streams[0] ?? new MediaStream([event.track]);
             this.player.srcObject = stream;
             void this.player.play().catch(() => {});
@@ -369,9 +369,9 @@ export class RtcService {
 
     private requestPointerLock(): void {
         const request = (
-            this.player.requestPointerLock as unknown as (
-                options?: { unadjustedMovement?: boolean },
-            ) => Promise<void>
+            this.player.requestPointerLock as unknown as (options?: {
+                unadjustedMovement?: boolean;
+            }) => Promise<void>
         ).bind(this.player);
 
         const fail = () => {
@@ -379,7 +379,9 @@ export class RtcService {
             this.onMouseModeChange?.("absolute");
         };
 
-        request({ unadjustedMovement: true }).catch(() => request()).catch(fail);
+        request({ unadjustedMovement: true })
+            .catch(() => request())
+            .catch(fail);
     }
 
     private readonly handlePointerLockChange = (): void => {

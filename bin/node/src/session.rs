@@ -10,9 +10,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use capture::{
     AudioCapture, AudioFrame as CapturedAudioFrame, AudioSink, Capture, CaptureOptions,
-    CaptureOutput, CapturedFrame, CapturedPixelFormat, FrameLease, FrameSink, ScalingMode,
-    VideoOutput, list_audio_devices,
+    CaptureOutput, CapturedFrame, CapturedPixelFormat, FrameSink, ScalingMode, VideoOutput,
+    list_audio_devices,
 };
+use codec::{AudioFrame, VideoFrame, VideoFrameType};
 
 use futures_util::{SinkExt, StreamExt};
 use gateway::{
@@ -30,7 +31,6 @@ use streaming::{
     connection::{RTCConfigurationBuilder, RTCPeerConnection},
     cxx::PeerConnectionState,
     description::RTCIceCandidate,
-    frame::{AudioFrame, NativeFrameKind, NativeVideoFrame},
     observer::RTCPeerConnectionObserver,
     track::{AudioTrack, MediaStreamTrack, VideoSenderParameters, VideoTrack},
 };
@@ -41,6 +41,9 @@ use crate::{config::Config, monitor::Monitor};
 
 const INPUT_CHANNEL: &str = "input";
 const INPUT_QUEUE: usize = 256;
+/// Floor reported to WebRTC so congestion control can reduce below the selected
+/// maximum bitrate.
+const MIN_VIDEO_BITRATE_BPS: u32 = 500_000;
 
 /// One host-side RTC session running on a dedicated runtime thread.
 pub struct Session;
@@ -152,7 +155,7 @@ impl Runtime {
             &rtc_config,
             VideoCodecConfig {
                 encoder: Some(codec),
-                decoder: Some(codec),
+                decoder: None,
             },
             observer,
         )?;
@@ -169,12 +172,14 @@ impl Runtime {
                 .await?;
         }
 
+        let max_bitrate_bps = settings.bitrate_kbps.saturating_mul(1000);
+        let min_bitrate_bps = max_bitrate_bps.min(MIN_VIDEO_BITRATE_BPS);
         peer.add_video_track(
             video_track.as_ref().clone(),
             "stream",
             VideoSenderParameters {
-                min_bitrate_bps: settings.bitrate_kbps.saturating_mul(1000) * 3 / 5,
-                max_bitrate_bps: settings.bitrate_kbps.saturating_mul(1000),
+                min_bitrate_bps,
+                max_bitrate_bps,
                 max_framerate: f64::from(settings.fps),
             },
         )
@@ -585,8 +590,8 @@ impl ScreenSink {
 }
 
 impl FrameSink for ScreenSink {
-    fn on_frame(&self, frame: &CapturedFrame<'_>) {
-        let Some(lease) = frame.retain() else {
+    fn on_frame(&self, frame: &CapturedFrame) {
+        let Some(texture) = frame.texture_arc() else {
             self.fail("librtc requires a retained converted video frame");
 
             return;
@@ -603,40 +608,21 @@ impl FrameSink for ScreenSink {
         };
 
         let timestamp_us = origin + frame.timestamp().as_micros() as i64;
-        let release_context = Box::into_raw(Box::new(lease)).cast::<std::ffi::c_void>();
-        let native = NativeVideoFrame {
-            kind: NativeFrameKind::D3D11Texture,
-            device: frame.device_raw(),
-            object: frame.texture_raw(),
-            array_index: 0,
-            format: frame.dxgi_format(),
-            width: frame.width(),
-            height: frame.height(),
-            timestamp_us,
-            rtp_timestamp: ((timestamp_us.max(0) as u128 * 90) / 1000) as u32,
-            release: Some(release_video_frame),
-            release_context,
-        };
+        let rtp_timestamp = ((timestamp_us.max(0) as u128 * 90) / 1000) as u32;
+        let video = VideoFrame::d3d11(
+            VideoFrameType::Delta,
+            texture,
+            0,
+            frame.width(),
+            frame.height(),
+            timestamp_us.max(0) as u64,
+            rtp_timestamp,
+        );
 
-        if !self.track.add_native_frame(&native) {
-            frame.discard_shared();
-
-            unsafe {
-                drop(Box::from_raw(release_context.cast::<FrameLease>()));
-            }
-
+        let accepted = self.track.add_frame(&video);
+        if !accepted {
             self.fail("librtc rejected the converted D3D11 video frame");
         }
-    }
-}
-
-unsafe extern "C" fn release_video_frame(context: *mut std::ffi::c_void) {
-    if context.is_null() {
-        return;
-    }
-
-    unsafe {
-        drop(Box::from_raw(context.cast::<FrameLease>()));
     }
 }
 
@@ -644,7 +630,7 @@ fn video_settings(settings: RpcVideoSettings) -> VideoSettings {
     VideoSettings {
         codec: match settings.codec {
             RpcVideoCodec::H264 => streaming::codec::VideoCodecId::H264,
-            RpcVideoCodec::Av1 => streaming::codec::VideoCodecId::Av1,
+            RpcVideoCodec::Av1 => streaming::codec::VideoCodecId::AV1,
         },
         resolution: streaming::VideoResolution {
             width: settings.resolution.width,

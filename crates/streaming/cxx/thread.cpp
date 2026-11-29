@@ -5,8 +5,8 @@
 //  Created by Mr.Panda on 2023/8/8.
 //
 
-#include "thread.h"
 #include "lifecycle.h"
+#include "thread.h"
 
 RtcThreads::RtcThreads()
     : worker_thread(webrtc::Thread::Create())

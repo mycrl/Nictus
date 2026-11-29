@@ -1,6 +1,5 @@
 use std::{
     ffi::{CString, NulError, c_char, c_void},
-    mem::size_of,
     ptr,
     sync::Arc,
 };
@@ -9,7 +8,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    codec::VideoCodecConfig,
+    codec::{VideoCodecConfig, VideoCodecId, create_decoder_factory, create_encoder_factory},
     cxx::{BundelPolicy, IceTransportPolicy, RtcpMuxPolicy},
     description::{
         CreateDescriptionError, CreateDescriptionKind, RTCSessionDescription, SetDescriptionError,
@@ -24,6 +23,8 @@ use crate::{
 pub enum RTCError {
     /// The native peer connection constructor returned null.
     CreateRTCFailed,
+    /// No Rust encoder backend is available for the selected codec.
+    CodecUnavailable(VideoCodecId),
     /// Data channel creation failed or returned a null channel.
     CreateDataChannelFailed(crate::channel::DataChannelError),
     /// Adding a track failed.
@@ -270,17 +271,17 @@ impl RTCPeerConnection {
     ///
     /// `observer` is called from WebRTC threads and must not block or call
     /// back into the connection. `codecs` selects the encoder and decoder
-    /// independently; leave either side `None` to let librtc pick the first
-    /// codec with a usable backend. Use [`codec::available_video_codecs`] to
-    /// discover what this build supports. This call initializes librtc's SSL
-    /// state when [`crate::initialize`] has not run. It does not install the
-    /// log hook and does not check [`crate::ABI_VERSION`].
+    /// independently; leave either side `None` when that video direction is
+    /// unused. Use [`codec::available_video_codecs`] to discover which Rust
+    /// codecs this build can use. This call initializes librtc's SSL state when
+    /// [`crate::initialize`] has not run. It does not install the log hook and
+    /// does not check [`crate::ABI_VERSION`].
     ///
     /// # Errors
     ///
-    /// Returns [`RTCError::CreateRTCFailed`] when librtc cannot allocate the
-    /// connection. That includes SSL initialization failure and a requested
-    /// codec without a usable backend in the selected direction.
+    /// Returns [`RTCError::CodecUnavailable`] when an encoder codec is selected
+    /// without a usable Rust backend. Returns [`RTCError::CreateRTCFailed`]
+    /// when librtc cannot allocate or initialize the connection.
     ///
     /// # Example
     ///
@@ -298,7 +299,7 @@ impl RTCPeerConnection {
     /// impl RTCPeerConnectionObserver for App {}
     ///
     /// fn main() -> Result<(), RTCError> {
-    ///     let codecs = VideoCodecConfig::symmetric(VideoCodecId::Av1);
+    ///     let codecs = VideoCodecConfig::symmetric(VideoCodecId::AV1);
     ///     let pc = RTCPeerConnection::new(&RTCConfiguration::default(), codecs, App)?;
     ///     let _ = pc;
     ///     Ok(())
@@ -361,23 +362,24 @@ impl RTCPeerConnection {
             peer_identity: optional_cstring_as_ptr(config.peer_identity.as_ref()),
         };
 
-        let codec_selection = crate::cxx::RTCVideoCodecSelection {
-            size: size_of::<crate::cxx::RTCVideoCodecSelection>(),
-            encoder: codecs.encoder.map_or(
-                crate::cxx::RTCVideoCodecType::RTCVideoCodecTypeGeneric,
-                |codec| codec.into_raw(),
-            ),
-            decoder: codecs.decoder.map_or(
-                crate::cxx::RTCVideoCodecType::RTCVideoCodecTypeGeneric,
-                |codec| codec.into_raw(),
-            ),
+        let codecs = crate::cxx::RTCVideoCodecImplementation {
+            size: std::mem::size_of::<crate::cxx::RTCVideoCodecImplementation>(),
+            encoder: codecs
+                .encoder
+                .map(|codec| create_encoder_factory(codec).ok_or(RTCError::CodecUnavailable(codec)))
+                .transpose()?
+                .unwrap_or(ptr::null_mut()),
+            decoder: codecs
+                .decoder
+                .map(create_decoder_factory)
+                .unwrap_or(ptr::null_mut()),
         };
 
         let observer = Observer::new(observer);
         let raw = unsafe {
-            crate::cxx::rtc_create_peer_connection(
+            crate::cxx::rtc_create_peer_connection_with_codecs(
                 ptr::from_ref(&config),
-                ptr::from_ref(&codec_selection),
+                ptr::from_ref(&codecs),
                 observer.as_ptr(),
             )
             .cast_const()

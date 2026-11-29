@@ -12,49 +12,10 @@
 #include "api/peer_connection_interface.h"
 #include "rtc.h"
 
-#include <atomic>
 #include <memory>
 #include <optional>
 
 class PeerConnectionResources;
-
-// A decoded native frame owned by librtc. Rust only ever holds the pointer; the
-// layout stays internal so no binding can depend on it.
-struct RTCNativeVideoHandle
-{
-    // Storage kind of the decoded surface.
-    RTCNativeFrameKind kind = RTCNativeFrameKindNone;
-
-    // Device that owns the surfaces: a CUcontext or an ID3D11Device.
-    void *device = nullptr;
-
-    // Per-plane device pointers. CUDA uses one per plane, D3D11 uses only the
-    // first and relies on the texture's own layout.
-    void *objects[4] = {};
-
-    // Bytes from one row to the next in each plane.
-    int32_t strides[4] = {};
-
-    // Number of valid entries in `objects` and `strides`.
-    uint32_t plane_count = 0;
-
-    // Texture array slice, or zero for non-array surfaces.
-    uint32_t array_index = 0;
-
-    // AVPixelFormat for CUDA surfaces, DXGI_FORMAT for D3D11 ones.
-    uint32_t format = 0;
-
-    uint32_t width = 0;
-    uint32_t height = 0;
-
-    // Backing resource the surfaces belong to, such as the decoded AVFrame.
-    // Released through `release_owner` when the last reference drops.
-    void *owner = nullptr;
-    void (*release_owner)(void *owner) = nullptr;
-
-    // References taken through the C ABI plus the decoder's own.
-    std::atomic<int> references{1};
-};
 
 struct RTCPeerConnection
 {

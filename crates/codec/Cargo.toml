@@ -3,17 +3,13 @@ name = "nictus-codec"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Low-latency video codec"
+description = "Media frame types and low-latency video codec"
 repository = "https://github.com/mycrl/Nictus"
 
 [dependencies]
 ffmpeg-sys-next = "9.1.1"
+hal = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
-windows = { workspace = true, features = [
-    "Win32_Graphics",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Direct3D12",
-] }
+tracing = { workspace = true }

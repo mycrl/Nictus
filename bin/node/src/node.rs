@@ -54,10 +54,9 @@ impl Node {
                 codecs: streaming::codec::available_video_codecs()
                     .into_iter()
                     .filter(|codec| codec.encoder_available)
-                    .filter_map(|codec| match codec.id {
-                        VideoCodecId::H264 => Some(VideoCodec::H264),
-                        VideoCodecId::Av1 => Some(VideoCodec::Av1),
-                        _ => None,
+                    .map(|codec| match codec.id {
+                        VideoCodecId::H264 => VideoCodec::H264,
+                        VideoCodecId::AV1 => VideoCodec::Av1,
                     })
                     .collect::<Vec<_>>(),
                 resolutions,

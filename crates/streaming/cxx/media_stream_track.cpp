@@ -106,89 +106,22 @@ MediaStreamTrack *webrtc_audio_track_into_media_stream_track(webrtc::AudioTrackI
     return track;
 }
 
-void rtc_add_video_track_frame(MediaStreamTrack *track, IVideoFrame *frame)
+bool rtc_add_video_track_frame(MediaStreamTrack *track, const IVideoFrame *frame)
 {
-    assert(track);
-    assert(frame);
-
-    if (!track->video_source)
+    if (!track || !frame || !track->video_source || frame->width == 0 || frame->height == 0)
     {
-        return;
+        return false;
     }
 
     auto *source = static_cast<IVideoTrackSource *>(track->video_source);
     auto video_frame = c_video_frame_into_webrtc_video_frame(frame);
-    if (video_frame)
-    {
-        source->AddFrame(*video_frame);
-    }
-}
-
-bool rtc_add_video_track_native_frame(MediaStreamTrack *track, const RTCNativeVideoFrame *frame)
-{
-    if (!track || !frame || !track->video_source)
-    {
-        return false;
-    }
-
-    // Reject anything librtc cannot hand to a GPU encoder unchanged.
-    if (frame->width == 0 || frame->height == 0 || !frame->object)
-    {
-        return false;
-    }
-
-    if (frame->kind == RTCNativeFrameKindD3D11Texture && !frame->device)
-    {
-        return false;
-    }
-
-    auto video_frame = c_native_frame_into_webrtc_video_frame(frame);
     if (!video_frame)
     {
         return false;
     }
 
-    auto *source = static_cast<IVideoTrackSource *>(track->video_source);
     source->AddFrame(*video_frame);
     return true;
-}
-
-void rtc_retain_native_video_frame(RTCNativeVideoHandle *handle)
-{
-    if (handle)
-    {
-        handle->references.fetch_add(1, std::memory_order_relaxed);
-    }
-}
-
-void rtc_free_native_video_frame(RTCNativeVideoHandle *handle)
-{
-    if (!handle)
-    {
-        return;
-    }
-
-    if (handle->references.fetch_sub(1, std::memory_order_acq_rel) == 1)
-    {
-        // Release the backing decoded frame before the handle itself: the device
-        // pointers it carries are only meaningful while that frame lives.
-        if (handle->owner && handle->release_owner)
-        {
-            handle->release_owner(handle->owner);
-        }
-
-        delete handle;
-    }
-}
-
-RTCNativeVideoHandle *rtc_video_frame_native(IVideoFrame *frame)
-{
-    if (!frame || frame->buffer_type != RTCVideoFrameBufferTypeNative)
-    {
-        return nullptr;
-    }
-
-    return frame->native_handle;
 }
 
 RTCTrackSinkRegistration *rtc_add_video_track_sink(MediaStreamTrack *track,

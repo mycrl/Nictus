@@ -20,8 +20,6 @@
 #include "peer_connection_resources.h"
 #include "rtc_internal.h"
 #include "thread.h"
-#include "video_decoder_factory.h"
-#include "video_encoder_factory.h"
 
 #include <cassert>
 #include <cstdio>
@@ -64,6 +62,24 @@ bool ensure_ssl_initialized()
     }
 
     return ssl_initialized;
+}
+
+void destroy_codec_implementations(const RTCVideoCodecImplementation *codecs)
+{
+    if (!codecs || codecs->size < sizeof(RTCVideoCodecImplementation))
+    {
+        return;
+    }
+
+    if (codecs->encoder && codecs->encoder->methods && codecs->encoder->methods->destroy)
+    {
+        codecs->encoder->methods->destroy(codecs->encoder);
+    }
+
+    if (codecs->decoder && codecs->decoder->methods && codecs->decoder->methods->destroy)
+    {
+        codecs->decoder->methods->destroy(codecs->decoder);
+    }
 }
 
 void shutdown_ssl()
@@ -172,8 +188,8 @@ bool rtc_set_video_track_sender_params(void *peer,
     auto *rtc = rtc_peer_connection(peer);
     auto *sender_state = media_stream_track_sender(track);
     if (!rtc || !rtc->resources || !rtc->resources->pc || !rtc->resources->threads || !track || !sender_state ||
-        !sender_state->value.has_value() || track->kind != MediaStreamTrackKindVideo || min_bitrate_bps > max_bitrate_bps ||
-        max_bitrate_bps == 0 || max_framerate <= 0)
+        !sender_state->value.has_value() || track->kind != MediaStreamTrackKindVideo ||
+        min_bitrate_bps > max_bitrate_bps || max_bitrate_bps == 0 || max_framerate <= 0)
     {
         return false;
     }
@@ -199,44 +215,25 @@ bool rtc_set_video_track_sender_params(void *peer,
         });
 }
 
-void *rtc_create_peer_connection(const RTCPeerConnectionConfigure *c_config,
-                                 const RTCVideoCodecSelection *codecs,
-                                 const RTCObserver *observer)
+void *rtc_create_peer_connection_with_codecs(const RTCPeerConnectionConfigure *c_config,
+                                             const RTCVideoCodecImplementation *codecs,
+                                             const RTCObserver *observer)
 {
-    assert(observer);
-
-    if (!ensure_ssl_initialized() || (codecs && codecs->size < sizeof(RTCVideoCodecSelection)))
+    if ((codecs && codecs->size < sizeof(RTCVideoCodecImplementation)) || !observer || !ensure_ssl_initialized())
     {
+        destroy_codec_implementations(codecs);
         return nullptr;
     }
 
-    const RTCVideoCodecType requested_encoder = codecs ? codecs->encoder : RTCVideoCodecTypeGeneric;
-    const RTCVideoCodecType requested_decoder = codecs ? codecs->decoder : RTCVideoCodecTypeGeneric;
+    std::unique_ptr<webrtc::VideoEncoderFactory> video_encoder_factory =
+        codecs && codecs->encoder ? std::unique_ptr<webrtc::VideoEncoderFactory>(
+                                        std::make_unique<librtc::IVideoEncoderFactory>(codecs->encoder))
+                                  : nullptr;
 
-    // Resolve against the probed catalog. An explicit selection must actually be
-    // usable, so a codec without a backend fails the call instead of silently
-    // degrading; an unset selection falls back to the first available codec.
-    std::unique_ptr<librtc::VideoEncoderFactory> video_encoder_factory;
-    if (const auto encoder = librtc::resolve_encoder(requested_encoder))
-    {
-        video_encoder_factory = std::make_unique<librtc::VideoEncoderFactory>(*encoder);
-    }
-
-    if (!video_encoder_factory && requested_encoder != RTCVideoCodecTypeGeneric)
-    {
-        return nullptr;
-    }
-
-    std::unique_ptr<librtc::VideoDecoderFactory> video_decoder_factory;
-    if (const auto decoder = librtc::resolve_decoder(requested_decoder))
-    {
-        video_decoder_factory = std::make_unique<librtc::VideoDecoderFactory>(*decoder);
-    }
-
-    if (!video_decoder_factory && requested_decoder != RTCVideoCodecTypeGeneric)
-    {
-        return nullptr;
-    }
+    std::unique_ptr<webrtc::VideoDecoderFactory> video_decoder_factory =
+        codecs && codecs->decoder ? std::unique_ptr<webrtc::VideoDecoderFactory>(
+                                        std::make_unique<librtc::IVideoDecoderFactory>(codecs->decoder))
+                                  : nullptr;
 
     RTCPeerConnection *rtc = new RTCPeerConnection{};
     rtc->resources = PeerConnectionResources::Create();

@@ -55,7 +55,7 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let pc = RTCPeerConnection::new(
 //!     &RTCConfiguration::default(),
-//!     VideoCodecConfig::symmetric(VideoCodecId::Av1),
+//!     VideoCodecConfig::symmetric(VideoCodecId::AV1),
 //!     App,
 //! )?;
 //! let _pending = offer(&pc);
@@ -67,7 +67,6 @@ pub mod channel;
 pub mod codec;
 pub mod connection;
 pub mod description;
-pub mod frame;
 pub mod logger;
 pub mod media;
 pub mod observer;
@@ -102,7 +101,7 @@ use crate::codec::VideoCodecId;
 ///
 /// [`initialize`] compares it with `rtc_get_abi_version`. A mismatch means the
 /// loaded `rtc` library cannot be used with this crate.
-pub const ABI_VERSION: u32 = 14;
+pub const ABI_VERSION: u32 = 16;
 
 /// One supported output resolution.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,7 +223,7 @@ pub fn initialize() -> Result<(), InitializeError> {
 /// fn main() -> Result<(), RTCError> {
 ///     let pc = RTCPeerConnection::new(
 ///         &RTCConfiguration::default(),
-///         VideoCodecConfig::symmetric(VideoCodecId::Av1),
+///         VideoCodecConfig::symmetric(VideoCodecId::AV1),
 ///         App,
 ///     )?;
 ///     drop(pc);

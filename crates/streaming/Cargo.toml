@@ -6,10 +6,17 @@ description = "Facilitating high-level interactions between Rust and WebRTC"
 license = "MIT"
 
 [dependencies]
+anyhow = { workspace = true }
+codec = { workspace = true }
 futures = { version = "0.3.34", features = ["alloc"] }
+hal = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Graphics",
+    "Win32_Graphics_Direct3D11",
+] }
 
 [build-dependencies]
 anyhow = { workspace = true }

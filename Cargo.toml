@@ -30,4 +30,6 @@ gateway = { path = "./crates/gateway", package = "nictus-gateway" }
 streaming = { path = "./crates/streaming", package = "nictus-streaming" }
 capture = { path = "./crates/capture", package = "nictus-capture" }
 convert = { path = "./crates/convert", package = "nictus-convert" }
+hal = { path = "./crates/hal", package = "nictus-hal" }
 input = { path = "./crates/input", package = "nictus-input" }
+codec = { path = "./crates/codec", package = "nictus-codec" }

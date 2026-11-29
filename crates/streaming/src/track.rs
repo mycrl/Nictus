@@ -18,7 +18,7 @@ use futures::channel::oneshot::{Sender, channel};
 
 use crate::{
     connection::{RTCError, RTCPeerConnection},
-    frame::{AudioFrame, NativeVideoFrame, RawEncodedVideoFrame, VideoFrame},
+    media::{AudioFrame, MediaFrame, VideoFrame, video_frame_to_raw},
 };
 
 mod private {
@@ -378,16 +378,6 @@ pub trait MediaStreamTrackSink: Sync + Send {
     fn sink(&self, frame: Self::Frame) -> bool;
 }
 
-pub(crate) trait MediaFrame: Send + Sync + 'static {
-    type Raw;
-
-    unsafe fn from_raw(raw: &Self::Raw) -> Option<Self>
-    where
-        Self: Sized;
-
-    unsafe fn free(raw: *mut Self::Raw);
-}
-
 type TrackSinkRegistrar<F> = unsafe fn(
     *mut crate::cxx::MediaStreamTrack,
     unsafe extern "C" fn(*mut c_void, *mut <F as MediaFrame>::Raw),
@@ -480,32 +470,21 @@ impl MediaStreamTrack<VideoTrack> {
         )
     }
 
-    /// Sends one YUV frame on a locally created track.
+    /// Sends one video frame on a locally created track.
     ///
-    /// `frame` is borrowed only for this call. A frame with a zero dimension,
-    /// or planar data that does not cover its strides, is not sent.
-    pub fn add_frame(&self, frame: &VideoFrame) {
-        let Ok(raw) = RawEncodedVideoFrame::try_from(frame) else {
-            return;
+    /// D3D11 frames retain the pooled texture Arc until WebRTC and the encoder
+    /// release it. Returns `false` for invalid frame data.
+    pub fn add_frame(&self, frame: &VideoFrame) -> bool {
+        let Ok(raw) = video_frame_to_raw(frame) else {
+            return false;
         };
 
         unsafe {
             crate::cxx::rtc_add_video_track_frame(
                 self.0.raw.cast_mut(),
-                std::ptr::from_ref(&raw.raw).cast_mut().cast(),
-            );
+                std::ptr::from_ref(&raw.raw),
+            )
         }
-    }
-
-    /// Sends one captured native frame without copying it to the CPU.
-    ///
-    /// `librtc` takes its own reference to the texture, so the caller may
-    /// release the texture as soon as this returns. Returns `false` when the
-    /// frame is unusable, for example a zero-sized texture or a D3D11 frame
-    /// without a device.
-    pub fn add_native_frame(&self, frame: &NativeVideoFrame) -> bool {
-        let raw = frame.to_sys();
-        unsafe { crate::cxx::rtc_add_video_track_native_frame(self.0.raw.cast_mut(), &raw) }
     }
 
     /// Registers an additional video sink with the native WebRTC track.
@@ -574,34 +553,6 @@ impl MediaStreamTrack<AudioTrack> {
     {
         self.add_sink_with::<AudioFrame, S>(sink, register_audio_sink)
             .await
-    }
-}
-
-impl MediaFrame for VideoFrame {
-    type Raw = crate::cxx::IVideoFrame;
-
-    unsafe fn from_raw(raw: &Self::Raw) -> Option<Self> {
-        VideoFrame::try_from(raw).ok()
-    }
-
-    unsafe fn free(raw: *mut Self::Raw) {
-        unsafe {
-            crate::cxx::rtc_free_video_frame(raw);
-        }
-    }
-}
-
-impl MediaFrame for AudioFrame {
-    type Raw = crate::cxx::IAudioFrame;
-
-    unsafe fn from_raw(raw: &Self::Raw) -> Option<Self> {
-        AudioFrame::try_from(raw).ok()
-    }
-
-    unsafe fn free(raw: *mut Self::Raw) {
-        unsafe {
-            crate::cxx::rtc_free_audio_frame(raw);
-        }
     }
 }
 

@@ -14,8 +14,8 @@ pub use self::{
         AudioSink, list_audio_devices,
     },
     video::{
-        Capture, CaptureOptions, CaptureOutput, CapturedFrame, CapturedPixelFormat, FrameLease,
-        FrameSink, MonitorId, MonitorInfo, ScalingMode, VideoOutput, list_monitors,
+        Capture, CaptureOptions, CaptureOutput, CapturedFrame, CapturedPixelFormat, FrameSink,
+        MonitorId, MonitorInfo, ScalingMode, VideoOutput, list_monitors,
     },
 };
 

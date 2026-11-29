@@ -2,14 +2,15 @@
 #![warn(missing_docs)]
 #![warn(unsafe_op_in_unsafe_fn)]
 
-//! Low-latency video encoding for D3D11 textures and system memory.
+//! Shared media frames and low-latency video encoding for D3D11 textures and
+//! system memory.
 //!
-//! Hardware encoding accepts NV12 `ID3D11Texture2D` surfaces directly. Each
-//! hardware [`VideoFrame`] holds a strong [`Arc`] reference to its texture. The
-//! encoder transfers that reference into an FFmpeg `AVBufferRef`, so the
-//! texture remains alive until FFmpeg and the hardware encoder have consumed
-//! it. Software encoding accepts a shared YUV420P byte buffer with explicit
-//! row strides.
+//! Hardware encoding accepts NV12 `ID3D11Texture2D` surfaces from `nictus-hal`.
+//! Each hardware [`VideoFrame`] holds a strong [`Arc`] reference to its texture.
+//! The encoder transfers a HAL texture lease into an FFmpeg `AVBufferRef`, so the
+//! texture remains alive until FFmpeg and the hardware encoder have consumed it.
+//! Software encoding accepts a shared YUV420P byte buffer with explicit row
+//! strides. This crate never performs direct D3D11 COM operations.
 //!
 //! Runtime codec probing prefers NVIDIA NVENC, then Intel QSV, and finally a
 //! software FFmpeg fallback. The crate targets Windows.
@@ -17,6 +18,7 @@
 //! ```no_run
 //! use std::sync::Arc;
 //!
+//! use hal::{EncoderHardware, Texture};
 //! use nictus_codec::{
 //!     VideoCodecId,
 //!     VideoCodec,
@@ -27,18 +29,13 @@
 //!     VideoFramePayload,
 //!     VideoFrameType,
 //! };
-//! use windows::Win32::Graphics::Direct3D11::{
-//!     ID3D11Device,
-//!     ID3D11Texture2D,
-//! };
 //! use std::task::Poll;
 //!
 //! fn encode_one(
-//!     device: ID3D11Device,
-//!     texture: Arc<ID3D11Texture2D>,
+//!     texture: Arc<Texture>,
+//!     hardware: EncoderHardware,
 //! ) -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut encoder = VideoEncoder::new(VideoEncoderOptions {
-//!         device,
 //!         codec: VideoCodec::Nvidia(VideoCodecType::Encoder(VideoCodecId::H264)),
 //!         width: 1920,
 //!         height: 1080,
@@ -46,13 +43,14 @@
 //!         bitrate: 12_000_000,
 //!         max_bitrate: 15_000_000,
 //!         min_bitrate: 6_000_000,
-//!     })?;
+//!     }, Some(hardware))?;
 //!
 //!     let _accepted = encoder.encode(VideoFrame {
-//!         ty: VideoFrameType::KeyFrame,
+//!         ty: VideoFrameType::Key,
 //!         width: 1920,
 //!         height: 1080,
 //!         timestamp_us: 0,
+//!         rtp_timestamp: 0,
 //!         payload: VideoFramePayload::D3D11Texture {
 //!             texture,
 //!             array_index: 0,
@@ -74,35 +72,52 @@
 
 pub mod encoder;
 
-use std::{ffi::CString, marker::PhantomData, ptr::null_mut, str::FromStr, sync::Arc};
+use std::{
+    collections::HashMap,
+    ffi::CString,
+    marker::PhantomData,
+    sync::{Arc, OnceLock},
+};
 
 use ffmpeg_sys_next::{
     AV_PKT_FLAG_KEY, AVDictionary, AVFrame, AVPacket, av_dict_free, av_dict_set, av_frame_alloc,
-    av_frame_free, av_packet_unref, avcodec_alloc_context3, avcodec_find_decoder_by_name,
-    avcodec_find_encoder_by_name, avcodec_free_context, avcodec_open2,
+    av_frame_free, av_packet_unref,
 };
-
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use hal::{EncoderHardware, HardwareBackend, HardwareError, Texture};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 
 pub use encoder::{VideoEncoder, VideoEncoderError, VideoEncoderOptions};
+
+/// A video codec identity exposed by this crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VideoCodecId {
+    /// AOMedia AV1.
+    #[serde(rename = "av1")]
+    AV1,
+    /// ITU-T H.264/AVC.
+    #[serde(rename = "h264")]
+    H264,
+}
 
 /// Whether a frame must be encoded independently or may reference earlier frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoFrameType {
     /// Force an IDR/key frame.
-    KeyFrame,
+    Key,
     /// Allow the encoder to emit a predicted frame.
     Delta,
 }
 
-/// Storage for one low-latency video frame.
+/// Storage for one video frame.
 ///
-/// Hardware textures use NV12. Software frames use YUV420P/I420.
+/// Hardware textures use NV12. Software frames use contiguous YUV420P/I420.
+#[derive(Clone)]
 pub enum VideoFramePayload {
     /// An NV12 D3D11 texture.
     D3D11Texture {
         /// Strong reference to the NV12 texture.
-        texture: Arc<ID3D11Texture2D>,
+        texture: Arc<Texture>,
         /// Texture-array slice containing the image.
         array_index: u32,
     },
@@ -116,33 +131,32 @@ pub enum VideoFramePayload {
         /// Byte stride of the Y, U, and V planes.
         ///
         /// The Y stride must be at least `width`; each chroma stride must be at
-        /// least `width / 2`. NV12 is not accepted.
+        /// least `width / 2`.
         strides: [u32; 3],
     },
 }
 
-/// One input frame for [`VideoEncoder`].
+/// One input or decoded video frame.
 ///
-/// Payload storage remains owned by the caller; hardware submissions retain an
-/// additional texture reference until FFmpeg finishes with the frame.
+/// Payload storage remains owned by the frame. Hardware submissions retain an
+/// additional texture reference until every encoder consumer releases it.
 ///
 /// ```
 /// use std::sync::Arc;
 ///
-/// use nictus_codec::{VideoFrame, VideoFramePayload, VideoFrameType};
-/// use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+/// use hal::Texture;
+/// use nictus_codec::{VideoFrame, VideoFrameType};
 ///
-/// fn frame(texture: Arc<ID3D11Texture2D>) -> VideoFrame {
-///     VideoFrame {
-///         ty: VideoFrameType::Delta,
-///         width: 1920,
-///         height: 1080,
-///         timestamp_us: 16_667,
-///         payload: VideoFramePayload::D3D11Texture {
-///             texture,
-///             array_index: 0,
-///         },
-///     }
+/// fn frame(texture: Arc<Texture>) -> VideoFrame {
+///     VideoFrame::d3d11(
+///         VideoFrameType::Delta,
+///         texture,
+///         0,
+///         1920,
+///         1080,
+///         16_667,
+///         1_500,
+///     )
 /// }
 /// ```
 pub struct VideoFrame {
@@ -154,21 +168,80 @@ pub struct VideoFrame {
     pub height: u32,
     /// Presentation timestamp in microseconds.
     pub timestamp_us: u64,
-    /// Consumable frame payload.
+    /// RTP timestamp using the 90 kHz video clock.
+    pub rtp_timestamp: u32,
+    /// Frame payload.
     pub payload: VideoFramePayload,
 }
 
-/// Video codec exposed by this crate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VideoCodecId {
-    /// AOMedia AV1.
-    AV1,
-    /// ITU-T H.264/AVC.
-    H264,
+impl VideoFrame {
+    /// Creates a D3D11-backed frame.
+    ///
+    /// The encoder validates that the texture is NV12 and has matching
+    /// dimensions when the frame is submitted.
+    pub fn d3d11(
+        ty: VideoFrameType,
+        texture: Arc<Texture>,
+        array_index: u32,
+        width: u32,
+        height: u32,
+        timestamp_us: u64,
+        rtp_timestamp: u32,
+    ) -> Self {
+        Self {
+            ty,
+            width,
+            height,
+            timestamp_us,
+            rtp_timestamp,
+            payload: VideoFramePayload::D3D11Texture {
+                texture,
+                array_index,
+            },
+        }
+    }
+
+    /// Creates a contiguous YUV420P/I420 frame.
+    ///
+    /// The encoder validates plane strides and payload length when the frame
+    /// is submitted.
+    pub fn i420(
+        ty: VideoFrameType,
+        data: Arc<[u8]>,
+        strides: [u32; 3],
+        width: u32,
+        height: u32,
+        timestamp_us: u64,
+        rtp_timestamp: u32,
+    ) -> Self {
+        Self {
+            ty,
+            width,
+            height,
+            timestamp_us,
+            rtp_timestamp,
+            payload: VideoFramePayload::Software { data, strides },
+        }
+    }
+}
+
+/// One PCM frame of signed 16-bit samples, interleaved by channel.
+#[derive(Clone, Debug)]
+pub struct AudioFrame {
+    /// Number of samples in each channel.
+    pub frames: usize,
+    /// Number of interleaved channels.
+    pub channels: usize,
+    /// Sample rate in hertz.
+    pub sample_rate: i32,
+    /// Capture time in milliseconds.
+    pub timestamp_ms: i64,
+    /// Interleaved samples.
+    pub samples: Vec<i16>,
 }
 
 /// Whether a codec identifier is used for encoding or decoding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VideoCodecType {
     /// Encoding direction.
     Encoder(VideoCodecId),
@@ -177,9 +250,9 @@ pub enum VideoCodecType {
 }
 
 /// One FFmpeg codec implementation and its hardware family.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VideoCodec {
-    /// NVIDIA CUDA/NVENC implementation.
+    /// NVIDIA NVENC implementation using D3D11 interop.
     Nvidia(VideoCodecType),
     /// Intel Quick Sync Video implementation.
     Qsv(VideoCodecType),
@@ -221,7 +294,7 @@ impl VideoCodec {
                 ("tune", "ll"),
                 ("zerolatency", "1"),
                 ("delay", "0"),
-                ("r", "cbr"),
+                ("rc", "cbr"),
                 ("rc-lookahead", "0"),
                 ("forced-idr", "1"),
                 ("strict_gop", "1"),
@@ -230,14 +303,14 @@ impl VideoCodec {
                 ("aq-strength", "8"),
                 ("multipass", "qres"),
                 ("profile", "high"),
-                ("coder", "caba"),
+                ("coder", "cabac"),
             ],
             Self::Nvidia(VideoCodecType::Encoder(VideoCodecId::AV1)) => &[
                 ("preset", "p4"),
                 ("tune", "ll"),
                 ("zerolatency", "1"),
                 ("delay", "0"),
-                ("r", "cbr"),
+                ("rc", "cbr"),
                 ("rc-lookahead", "0"),
                 ("forced-idr", "1"),
                 ("strict_gop", "1"),
@@ -260,7 +333,7 @@ impl VideoCodec {
             ],
             Self::Fallback(VideoCodecType::Encoder(VideoCodecId::H264)) => &[
                 ("profile", "high"),
-                ("coder", "caba"),
+                ("coder", "cabac"),
                 ("preset", "ultrafast"),
                 ("tune", "zerolatency"),
             ],
@@ -353,63 +426,74 @@ impl VideoCodec {
     }
 }
 
-/// Probes FFmpeg codec implementations available on the current machine.
+/// Probes FFmpeg encoder implementations available on the current machine.
 ///
-/// The probe opens each candidate context rather than trusting only the
-/// registry. NVIDIA and QSV candidates are attempted first. When none can be
-/// opened, the software fallback is returned unconditionally.
+/// Each candidate is checked by resolving its FFmpeg encoder, opening a
+/// minimally configured codec context, and releasing it immediately. The probe
+/// prefers NVIDIA NVENC, then Intel QSV, and finally software encoding.
+///
+/// ```no_run
+/// use nictus_codec::{RuntimeCodecProbe, VideoCodecId, VideoCodecType};
+///
+/// let codecs = RuntimeCodecProbe::probe(
+///     VideoCodecType::Encoder(VideoCodecId::H264),
+/// );
+///
+/// assert!(!codecs.is_empty());
+/// ```
 pub struct RuntimeCodecProbe;
 
 impl RuntimeCodecProbe {
     /// Returns the usable implementations for one codec direction.
-    ///
-    /// ```no_run
-    /// use nictus_codec::{RuntimeCodecProbe, VideoCodecId, VideoCodecType};
-    ///
-    /// let codecs = RuntimeCodecProbe::probe(
-    ///     VideoCodecType::Encoder(VideoCodecId::H264),
-    /// );
-    ///
-    /// assert!(!codecs.is_empty());
-    /// ```
     pub fn probe(ty: VideoCodecType) -> Vec<VideoCodec> {
-        let mut items = Vec::with_capacity(10);
+        static CACHE: OnceLock<Mutex<HashMap<VideoCodecType, Vec<VideoCodec>>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(codecs) = cache.lock().get(&ty) {
+            return codecs.clone();
+        }
 
-        for item in [VideoCodec::Nvidia(ty), VideoCodec::Qsv(ty)] {
-            let name = CString::from_str(item.codec_name()).unwrap();
+        let codecs = Self::probe_uncached(ty);
+        cache.lock().insert(ty, codecs.clone());
+        codecs
+    }
 
-            let codec = match item.ty() {
-                VideoCodecType::Decoder(_) => unsafe {
-                    avcodec_find_decoder_by_name(name.as_ptr())
-                },
-                VideoCodecType::Encoder(_) => unsafe {
-                    avcodec_find_encoder_by_name(name.as_ptr())
-                },
+    fn probe_uncached(ty: VideoCodecType) -> Vec<VideoCodec> {
+        if matches!(ty, VideoCodecType::Decoder(_)) {
+            return Vec::new();
+        }
+
+        let mut codecs = Vec::with_capacity(3);
+        for codec in [
+            VideoCodec::Nvidia(ty),
+            VideoCodec::Qsv(ty),
+            VideoCodec::Fallback(ty),
+        ] {
+            let Ok(hardware) = Self::create_hardware(codec) else {
+                continue;
             };
-
-            if codec.is_null() {
-                continue;
-            }
-
-            let mut context = unsafe { avcodec_alloc_context3(codec) };
-            if context.is_null() {
-                continue;
-            }
-
-            if unsafe { avcodec_open2(context, codec, null_mut()) } == 0 {
-                items.push(item);
-            }
-
-            unsafe {
-                avcodec_free_context(&mut context);
+            let options = VideoEncoderOptions {
+                codec,
+                width: 1280,
+                height: 720,
+                fps: 30,
+                bitrate: 2_000_000,
+                max_bitrate: 3_000_000,
+                min_bitrate: 1_000_000,
+            };
+            if encoder::EncoderContext::open(&options, hardware).is_ok() {
+                codecs.push(codec);
             }
         }
 
-        if items.is_empty() {
-            items.push(VideoCodec::Fallback(ty));
-        }
+        codecs
+    }
 
-        items
+    fn create_hardware(codec: VideoCodec) -> Result<Option<EncoderHardware>, HardwareError> {
+        match codec {
+            VideoCodec::Nvidia(_) => EncoderHardware::new(HardwareBackend::Nvidia).map(Some),
+            VideoCodec::Qsv(_) => EncoderHardware::new(HardwareBackend::Intel).map(Some),
+            VideoCodec::Fallback(_) => Ok(None),
+        }
     }
 }
 

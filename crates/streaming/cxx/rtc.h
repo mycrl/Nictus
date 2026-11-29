@@ -1,4 +1,4 @@
-﻿/**
+/**
  * rtc.h - public C API of librtc.
  *
  * Created by Mr.Panda on 2023/2/21.
@@ -27,7 +27,7 @@
 #endif
 
 // ABI version reported by rtc_get_abi_version.
-#define LIBRTC_ABI_VERSION 14
+#define LIBRTC_ABI_VERSION 16
 
 #ifdef __cplusplus
 extern "C"
@@ -511,26 +511,6 @@ extern "C"
         // 8-bit planar 4:2:0.
         RTCVideoFrameBufferTypeI420 = 1,
 
-        // 8-bit planar 4:2:0 with alpha.
-        RTCVideoFrameBufferTypeI420A = 2,
-
-        // 8-bit planar 4:2:2.
-        RTCVideoFrameBufferTypeI422 = 3,
-
-        // 8-bit planar 4:4:4.
-        RTCVideoFrameBufferTypeI444 = 4,
-
-        // 10-bit planar 4:2:0 stored in 16-bit samples.
-        RTCVideoFrameBufferTypeI010 = 5,
-
-        // 10-bit planar 4:2:2 stored in 16-bit samples.
-        RTCVideoFrameBufferTypeI210 = 6,
-
-        // 10-bit planar 4:4:4 stored in 16-bit samples.
-        RTCVideoFrameBufferTypeI410 = 7,
-
-        // 8-bit semi-planar NV12.
-        RTCVideoFrameBufferTypeNV12 = 8,
     } RTCVideoFrameBufferType;
 
     // Which native storage a frame refers to.
@@ -542,22 +522,27 @@ extern "C"
         // A Direct3D 11 texture, as produced by desktop capture.
         RTCNativeFrameKindD3D11Texture = 1,
 
-        // A CUDA device pointer, as produced by NVDEC.
-        RTCNativeFrameKindCudaBuffer = 2,
     } RTCNativeFrameKind;
 
     /**
-     * A pushed native frame, described without callbacks.
+     * Keeps a pooled texture alive while WebRTC or a codec references it.
+     *
+     * `context` is an opaque Rust `Arc<ID3D11Texture2D>` token. `retain`
+     * increments the strong count and `release` decrements it.
+     */
+    typedef struct
+    {
+        void *context;
+        void (*retain)(void *context);
+        void (*release)(void *context);
+    } RTCVideoFrameLease;
+
+    /**
+     * A native frame backed by an `ID3D11Texture2D`.
      *
      * Rust describes the texture it already owns; librtc takes its own reference
-     * and never calls back into Rust for the pixels. `object` is an
-     * ID3D11Texture2D for RTCVideoFrameKindD3D11Texture and a CUdeviceptr for
-     * RTCVideoFrameKindCudaBuffer. `device` is the ID3D11Device that created the
-     * texture.
-     *
-     * The fields are borrowed for the duration of rtc_add_video_track_frame.
-     * librtc retains the object before returning, so the caller may release its
-     * own reference immediately afterwards.
+     * and never reads the pixels. `device` and `object` are borrowed for the
+     * call; every consumer retains `texture_lease` before keeping the frame.
      */
     typedef struct
     {
@@ -567,7 +552,7 @@ extern "C"
         // ID3D11Device that owns `object`. Required for D3D11 textures.
         void *device;
 
-        // ID3D11Texture2D or CUdeviceptr.
+        // ID3D11Texture2D.
         void *object;
 
         // Texture array slice to use as the frame.
@@ -588,32 +573,18 @@ extern "C"
         // RTP clock timestamp. Video uses a 90 kHz clock.
         uint32_t rtp_timestamp;
 
-        // Optional callback invoked after every librtc/WebRTC reference to the
-        // texture has been released. NULL when the caller does not use a pool.
-        void (*release)(void *ctx);
-
-        // Context passed to `release`.
-        void *release_ctx;
+        // Pool lease shared by all consumers of this texture.
+        RTCVideoFrameLease texture_lease;
     } RTCNativeVideoFrame;
-
-    /**
-     * An opaque decoded native frame owned by librtc.
-     *
-     * Returned by rtc_video_frame_native() and released with
-     * rtc_free_native_video_frame. Rust treats it as an opaque handle: it never
-     * interprets the pixels, and passing the frame on to a renderer only
-     * forwards the pointer.
-     */
-    typedef struct RTCNativeVideoHandle RTCNativeVideoHandle;
 
     /**
      * A borrowed video frame view.
      *
-     * For planar formats, strides are measured in bytes. I420, I422, I444,
-     * I010, I210 and I410 use three planes. I420A uses four planes. NV12 uses
-     * two planes. Frames backed by hardware surfaces set `buffer_type` to
-     * RTCVideoFrameBufferTypeNative and carry a handle in `native_handle`
-     * instead of planes; obtain it with rtc_video_frame_native().
+     * The bridge accepts I420 and native D3D11 frames.
+     *
+     * For I420, strides are measured in bytes and `plane_count` must be three.
+     * Native frames set `buffer_type` to RTCVideoFrameBufferTypeNative and use
+     * `native_frame`.
      */
     typedef struct
     {
@@ -642,12 +613,11 @@ extern "C"
         uint32_t strides[4];
 
         /**
-         * Native frame owned by librtc, or NULL for a planar frame.
+         * Raw native frame view for codec bridges.
          *
-         * Valid only until the frame callback returns; take another reference
-         * with rtc_retain_native_video_frame before keeping it.
+         * Populated for D3D11 codec frames. Borrowed for the current call.
          */
-        RTCNativeVideoHandle *native_handle;
+        RTCNativeVideoFrame native_frame;
     } IVideoFrame;
 
     // One borrowed PCM frame of interleaved signed 16-bit samples.
@@ -913,91 +883,387 @@ extern "C"
         RTCConnectionChangeCallback on_connection_change;
     } RTCObserver;
 
-    // Video codec identifier. Values match webrtc::VideoCodecType.
-    typedef enum
+    /**
+     * Status returned by every fallible bridge function.
+     *
+     * ICodecStatusOk is zero. Implementations must reject unknown status
+     * values rather than treating them as success.
+     */
+    typedef int32_t ICodecStatus;
+    enum
     {
-        // A codec that is not one of the named values below.
-        RTCVideoCodecTypeGeneric = 0,
-
-        // VP8.
-        RTCVideoCodecTypeVP8 = 1,
-
-        // VP9.
-        RTCVideoCodecTypeVP9 = 2,
-
-        // AV1.
-        RTCVideoCodecTypeAV1 = 3,
-
-        // H.264.
-        RTCVideoCodecTypeH264 = 4,
-
-        // H.265.
-        RTCVideoCodecTypeH265 = 5,
-    } RTCVideoCodecType;
+        ICodecStatusOk = 0,
+        ICodecStatusInvalidArgument = 1,
+        ICodecStatusUnsupported = 2,
+        ICodecStatusClosed = 3,
+        ICodecStatusResourceExhausted = 4,
+        ICodecStatusCallbackFailed = 5,
+        ICodecStatusInternal = 6,
+        ICodecStatusPending = 7,
+    };
 
     /**
-     * One video codec this build can encode and/or decode.
+     * Stable codec identifiers used on the C ABI.
      *
-     * Returned by rtc_get_video_codecs after probing the backends. Only codecs
-     * with at least one available direction are reported.
+     * These are bridge values, not Rust enum discriminants. The bridge maps
+     * them to VideoCodecId and to the WebRTC SDP names "AV1" and "H264".
+     */
+    typedef int32_t ICodecVideoCodecId;
+    enum
+    {
+        ICodecVideoCodecUnknown = 0,
+        ICodecVideoCodecAV1 = 1,
+        ICodecVideoCodecH264 = 2,
+    };
+
+    /** Frame classification used by codec::VideoFrameType. */
+    typedef int32_t ICodecVideoFrameType;
+    enum
+    {
+        ICodecVideoFrameTypeUnknown = 0,
+        ICodecVideoFrameTypeKey = 1,
+        ICodecVideoFrameTypeDelta = 2,
+    };
+
+    /** Media mode requested by WebRTC. */
+    typedef int32_t ICodecVideoCodecMode;
+    enum
+    {
+        ICodecVideoCodecModeUnknown = 0,
+        ICodecVideoCodecModeRealtime = 1,
+        ICodecVideoCodecModeScreenshare = 2,
+    };
+
+    /**
+     * Minimal SDP format used by the factories.
+     *
+     * The current Rust contract carries only the selected codec. The C++
+     * adapter creates webrtc::SdpVideoFormat from codec using:
+     *
+     *   ICodecVideoCodecAV1  -> "AV1"
+     *   ICodecVideoCodecH264 -> "H264"
+     *
+     * Size: 4 bytes.
+     */
+    typedef struct ICodecSdpVideoFormat
+    {
+        ICodecVideoCodecId codec;
+    } ICodecSdpVideoFormat;
+
+    /**
+     * Outcome of VideoEncoderFactory::query_codec_support.
+     *
+     * Size: 2 bytes.
+     */
+    typedef struct ICodecCodecSupport
+    {
+        uint8_t is_supported;
+        uint8_t is_power_efficient;
+    } ICodecCodecSupport;
+
+    /**
+     * Settings derived from WebRTC's webrtc::VideoCodec.
+     *
+     * Bitrates are bits per second. `mode` is ICodecVideoCodecMode.
+     *
+     * Windows x64 layout (natural alignment):
+     *   offset  0: codec                 (int32)
+     *   offset  4: width                 (uint16)
+     *   offset  6: height                (uint16)
+     *   offset  8: start_bitrate         (uint32)
+     *   offset 12: max_bitrate           (uint32)
+     *   offset 16: min_bitrate           (uint32)
+     *   offset 20: max_framerate         (uint32)
+     *   offset 24: active                (uint8)
+     *   offset 25: reserved[7]
+     *   offset 32: qp_max                (uint64)
+     *   offset 40: mode                  (int32)
+     *   offset 44: reserved2             (uint32)
+     *   size: 48 bytes
+     */
+    typedef struct ICodecVideoCodecSettings
+    {
+        ICodecVideoCodecId codec;
+        uint16_t width;
+        uint16_t height;
+        uint32_t start_bitrate;
+        uint32_t max_bitrate;
+        uint32_t min_bitrate;
+        uint32_t max_framerate;
+        uint8_t active;
+        uint8_t reserved[7];
+        uint64_t qp_max;
+        ICodecVideoCodecMode mode;
+        uint32_t reserved2;
+    } ICodecVideoCodecSettings;
+
+    /**
+     * Compressed image passed to an encoder sink or decoder input.
+     *
+     * `data` is borrowed. It is valid only for the callback that receives an
+     * instance, or for the duration of a decode call when supplied as input.
+     *
+     * Windows x64 layout:
+     *   offset  0: data                  (const uint8_t*)
+     *   offset  8: data_len              (size_t)
+     *   offset 16: type                  (int32)
+     *   offset 20: width                 (uint32)
+     *   offset 24: height                (uint32)
+     *   offset 28: rtp_timestamp         (uint32)
+     *   offset 32: capture_timestamp_us  (int64)
+     *   size: 40 bytes
+     */
+    typedef struct ICodecEncodedImage
+    {
+        const uint8_t *data;
+        size_t data_len;
+        ICodecVideoFrameType type;
+        uint32_t width;
+        uint32_t height;
+        uint32_t rtp_timestamp;
+        int64_t capture_timestamp_us;
+    } ICodecEncodedImage;
+
+    /** Maximum encoder implementation-name length. */
+    enum
+    {
+        ICodecImplementationNameCapacity = 64,
+    };
+
+    /**
+     * Encoder information returned to WebRTC.
+     *
+     * `implementation_name` is copied into this fixed-size, null-terminated
+     * buffer.
+     *
+     * Size: 72 bytes on Windows x64.
+     */
+    typedef struct ICodecEncoderInfo
+    {
+        char implementation_name[ICodecImplementationNameCapacity];
+        uint8_t is_hardware_accelerated;
+        uint8_t supports_native_handle;
+        uint8_t has_trusted_rate_controller;
+        uint8_t reserved;
+        uint32_t requested_resolution_alignment;
+    } ICodecEncoderInfo;
+
+    /**
+     * Runtime rate-control update.
+     *
+     * Bitrates and bandwidth are bits per second. `fps` is frames per second.
+     *
+     * Size: 16 bytes.
+     */
+    typedef struct ICodecRateControlParameters
+    {
+        uint32_t target_bitrate;
+        uint32_t bitrate;
+        float fps;
+        uint32_t bandwidth;
+    } ICodecRateControlParameters;
+
+    /**
+     * Encoder initialization options.
+     *
+     * The Rust contract uses Option<u32> for the thread limit. Across the C ABI
+     * it is represented by has_encoder_thread_limit:
+     *
+     *   0 -> encoder_thread_limit is ignored
+     *   1 -> encoder_thread_limit contains the requested limit
+     *
+     * Size: 24 bytes on Windows x64.
+     */
+    typedef struct ICodecVideoEncoderOptions
+    {
+        uint32_t number_of_cores;
+        uint8_t has_encoder_thread_limit;
+        uint8_t reserved[3];
+        uint32_t encoder_thread_limit;
+        size_t max_payload_size;
+    } ICodecVideoEncoderOptions;
+
+    /**
+     * Decoder settings and options.
+     *
+     * Size: 4 bytes.
+     */
+    typedef struct ICodecVideoDecoderSettings
+    {
+        ICodecVideoCodecId codec;
+    } ICodecVideoDecoderSettings;
+
+    /** Size: 16 bytes on Windows x64. */
+    typedef struct ICodecVideoDecoderOptions
+    {
+        uint32_t number_of_cores;
+        uint32_t reserved;
+        size_t max_payload_size;
+    } ICodecVideoDecoderOptions;
+
+    /**
+     * Caller-owned format buffer filled by a factory method.
+     *
+     * `items` and `capacity` are supplied by C++. Rust writes up to `capacity`
+     * entries and stores the written count in `count`. No allocation ownership
+     * crosses the ABI.
+     */
+    typedef struct ICodecVideoFormatList
+    {
+        ICodecSdpVideoFormat *items;
+        size_t capacity;
+        size_t count;
+    } ICodecVideoFormatList;
+
+    typedef struct ICodecVideoEncoderFactory ICodecVideoEncoderFactory;
+    typedef struct ICodecVideoEncoder ICodecVideoEncoder;
+    typedef struct ICodecVideoDecoderFactory ICodecVideoDecoderFactory;
+    typedef struct ICodecVideoDecoder ICodecVideoDecoder;
+    typedef struct ICodecVideoEncoderFactoryMethods ICodecVideoEncoderFactoryMethods;
+    typedef struct ICodecVideoEncoderMethods ICodecVideoEncoderMethods;
+    typedef struct ICodecVideoDecoderFactoryMethods ICodecVideoDecoderFactoryMethods;
+    typedef struct ICodecVideoDecoderMethods ICodecVideoDecoderMethods;
+
+    /** Encoder factory method table. */
+    struct ICodecVideoEncoderFactoryMethods
+    {
+        ICodecStatus (*get_supported_formats)(ICodecVideoEncoderFactory *self, ICodecVideoFormatList *out_formats);
+        ICodecStatus (*query_codec_support)(ICodecVideoEncoderFactory *self,
+                                            const ICodecSdpVideoFormat *format,
+                                            const char *scalability_mode,
+                                            size_t scalability_mode_len,
+                                            ICodecCodecSupport *out_support);
+        ICodecStatus (*create)(ICodecVideoEncoderFactory *self,
+                               const ICodecSdpVideoFormat *format,
+                               ICodecVideoEncoder **out_encoder);
+        void (*destroy)(ICodecVideoEncoderFactory *self);
+    };
+
+    /**
+     * Encoder method table.
+     *
+     * `next_encoded_image` returns ICodecStatusPending when no packet is
+     * available. `free_encoded_image` releases an image it returns.
+     */
+    struct ICodecVideoEncoderMethods
+    {
+        ICodecStatus (*get_encoder_info)(ICodecVideoEncoder *self, ICodecEncoderInfo *out_info);
+        ICodecStatus (*init)(ICodecVideoEncoder *self,
+                             const ICodecVideoCodecSettings *settings,
+                             const ICodecVideoEncoderOptions *options);
+        ICodecStatus (*encode)(ICodecVideoEncoder *self,
+                               const IVideoFrame *frame,
+                               const ICodecVideoFrameType *frame_types,
+                               size_t frame_type_count);
+        ICodecStatus (*next_encoded_image)(ICodecVideoEncoder *self, ICodecEncodedImage *out_image);
+        void (*free_encoded_image)(ICodecEncodedImage *image);
+        ICodecStatus (*set_rates)(ICodecVideoEncoder *self, const ICodecRateControlParameters *parameters);
+        void (*release)(ICodecVideoEncoder *self);
+        void (*destroy)(ICodecVideoEncoder *self);
+    };
+
+    /**
+     * Decoder factory method table.
+     */
+    struct ICodecVideoDecoderFactoryMethods
+    {
+        ICodecStatus (*get_supported_formats)(ICodecVideoDecoderFactory *self, ICodecVideoFormatList *out_formats);
+        ICodecStatus (*create)(ICodecVideoDecoderFactory *self,
+                               const ICodecSdpVideoFormat *format,
+                               ICodecVideoDecoder **out_decoder);
+        void (*destroy)(ICodecVideoDecoderFactory *self);
+    };
+
+    /**
+     * Decoder method table.
+     *
+     * `next_decoded_image` returns ICodecStatusPending when no frame is
+     * available. `free_video_frame` releases a frame it returns.
+     */
+    struct ICodecVideoDecoderMethods
+    {
+        ICodecStatus (*init)(ICodecVideoDecoder *self,
+                             const ICodecVideoDecoderSettings *settings,
+                             const ICodecVideoDecoderOptions *options);
+        ICodecStatus (*decode)(ICodecVideoDecoder *self,
+                               const ICodecEncodedImage *input,
+                               uint8_t missing_frames,
+                               int64_t render_time_ms);
+        ICodecStatus (*next_decoded_image)(ICodecVideoDecoder *self, IVideoFrame *out_frame);
+        void (*free_video_frame)(IVideoFrame *frame);
+        void (*release)(ICodecVideoDecoder *self);
+        void (*destroy)(ICodecVideoDecoder *self);
+    };
+
+    /**
+     * Interface header shared by every codec object.
+     *
+     * Rust allocates the concrete object and returns its address through an
+     * existing bridge/setup API. C++ must never free these objects directly;
+     * it calls the `destroy` entry in the method table.
+     *
+     * Windows x64 layout:
+     *   offset 0: abi_version (uint32)
+     *   offset 4: reserved    (uint32)
+     *   offset 8: methods     (pointer)
+     *   offset 16: context    (void*)
+     *   size: 24 bytes
+     */
+    struct ICodecVideoEncoderFactory
+    {
+        uint32_t abi_version;
+        uint32_t reserved;
+        const ICodecVideoEncoderFactoryMethods *methods;
+        void *context;
+    };
+
+    struct ICodecVideoEncoder
+    {
+        uint32_t abi_version;
+        uint32_t reserved;
+        const ICodecVideoEncoderMethods *methods;
+        void *context;
+    };
+
+    struct ICodecVideoDecoderFactory
+    {
+        uint32_t abi_version;
+        uint32_t reserved;
+        const ICodecVideoDecoderFactoryMethods *methods;
+        void *context;
+    };
+
+    struct ICodecVideoDecoder
+    {
+        uint32_t abi_version;
+        uint32_t reserved;
+        const ICodecVideoDecoderMethods *methods;
+        void *context;
+    };
+
+    /**
+     * Codec interfaces supplied by Rust to one peer connection.
+     *
+     * Ownership of every non-NULL interface transfers when the peer connection
+     * creation function is called. librtc destroys each interface before
+     * returning, including on failure.
      */
     typedef struct
     {
-        // Codec identity.
-        RTCVideoCodecType type;
-
-        // SDP format name, for example "AV1" or "H264". Static storage; valid
-        // for the process lifetime.
-        const char *sdp_name;
-
-        // Whether an encoder backend is available.
-        bool encoder_available;
-
-        // Whether a decoder backend is available.
-        bool decoder_available;
-
-        // Whether the encoder backend uses hardware acceleration.
-        bool encoder_hardware;
-
-        // Whether the decoder backend uses hardware acceleration.
-        bool decoder_hardware;
-    } RTCVideoCodecInfo;
-
-    /**
-     * Encoder and decoder codec selection for one peer connection.
-     *
-     * The two directions are selected independently. Set `encoder` to
-     * RTCVideoCodecTypeGeneric to create a receive-only connection, and
-     * `decoder` to RTCVideoCodecTypeGeneric for a send-only one.
-     *
-     * Pass a NULL selection when creating a peer connection to use the first
-     * available codec for each direction.
-     */
-    typedef struct
-    {
-        // Must be sizeof(RTCVideoCodecSelection).
+        // Must be sizeof(RTCVideoCodecImplementation).
         size_t size;
 
-        // Codec used to encode outgoing video.
-        RTCVideoCodecType encoder;
+        // Optional outgoing video implementation. NULL leaves outgoing video
+        // codecs unavailable.
+        ICodecVideoEncoderFactory *encoder;
 
-        // Codec used to decode incoming video.
-        RTCVideoCodecType decoder;
-    } RTCVideoCodecSelection;
+        // Optional incoming video implementation. NULL leaves incoming video
+        // codecs unavailable.
+        ICodecVideoDecoderFactory *decoder;
+    } RTCVideoCodecImplementation;
 
     // Returns the ABI version of the loaded librtc library.
     LIBRTC_API uint32_t rtc_get_abi_version(void);
-
-    /**
-     * Returns the video codecs this build can actually use.
-     *
-     * The list is probed from the compiled-in backends, so a codec appears only
-     * when at least one direction is available. The result is static storage
-     * that stays valid for the process lifetime; do not free it. `count` is
-     * required and receives the number of entries. Returns NULL when no codec is
-     * available.
-     */
-    LIBRTC_API const RTCVideoCodecInfo *rtc_get_video_codecs(size_t *count);
 
     /**
      * Initializes process-wide WebRTC facilities.
@@ -1057,18 +1323,17 @@ extern "C"
     LIBRTC_API void rtc_remove_log_handler(void);
 
     /**
-     * Creates a peer connection between the local device and a remote peer.
+     * Creates a peer connection using codec interfaces supplied by Rust.
      *
-     * `config`, `codecs` and `observer` are borrowed. String fields in `config`
-     * are copied before this function returns. `codecs` selects the encoder and
-     * decoder independently; a NULL `codecs` picks the first available codec for
-     * each direction. The observer and its `ctx` must stay valid until
-     * rtc_close_peer_connection returns. Returns NULL on failure. The caller
-     * closes the connection with rtc_close_peer_connection.
+     * The factory interfaces replace the compiled-in video encoder/decoder
+     * implementations. Every non-NULL interface must be uniquely owned by the
+     * caller. Ownership transfers when this function is called, including when
+     * creation fails; librtc destroys each supplied interface before
+     * returning. The caller must not use or destroy it afterwards.
      */
-    LIBRTC_API void *rtc_create_peer_connection(const RTCPeerConnectionConfigure *config,
-                                                const RTCVideoCodecSelection *codecs,
-                                                const RTCObserver *observer);
+    LIBRTC_API void *rtc_create_peer_connection_with_codecs(const RTCPeerConnectionConfigure *config,
+                                                            const RTCVideoCodecImplementation *codecs,
+                                                            const RTCObserver *observer);
 
     /**
      * Closes the peer connection and destroys the handle.
@@ -1198,10 +1463,10 @@ extern "C"
      * sender rejects the parameters.
      */
     LIBRTC_API bool rtc_set_video_track_sender_params(void *rtc,
-                                                       MediaStreamTrack *track,
-                                                       uint32_t min_bitrate_bps,
-                                                       uint32_t max_bitrate_bps,
-                                                       double max_framerate);
+                                                      MediaStreamTrack *track,
+                                                      uint32_t min_bitrate_bps,
+                                                      uint32_t max_bitrate_bps,
+                                                      double max_framerate);
 
     /**
      * Releases the native sender for teardown.
@@ -1297,35 +1562,10 @@ extern "C"
     /**
      * Sends one frame on a locally created video track.
      *
-     * `frame` is borrowed only for this call.
+     * `frame` and its native texture lease are borrowed only for this call.
+     * Returns false when the frame or lease is invalid.
      */
-    LIBRTC_API void rtc_add_video_track_frame(MediaStreamTrack *track, IVideoFrame *frame);
-
-    /**
-     * Sends one captured native frame without a CPU copy.
-     *
-     * librtc takes its own reference to `frame->object` and hands the texture
-     * straight to the encoder, scaling and converting on the GPU. The caller may
-     * release its reference as soon as this returns. Returns false when the
-     * frame is unusable, for example a zero-sized texture or a mismatched
-     * device.
-     */
-    LIBRTC_API bool rtc_add_video_track_native_frame(MediaStreamTrack *track, const RTCNativeVideoFrame *frame);
-
-    // Takes another reference on a decoded native frame for the caller to keep.
-    LIBRTC_API void rtc_retain_native_video_frame(RTCNativeVideoHandle *handle);
-
-    // Releases one reference on a decoded native frame.
-    LIBRTC_API void rtc_free_native_video_frame(RTCNativeVideoHandle *handle);
-
-    /**
-     * Returns the native storage of a hardware-backed frame.
-     *
-     * Returns NULL for planar frames or frames that were not decoded on the
-     * GPU. The returned handle stays owned by `frame`; use
-     * rtc_retain_native_video_frame to keep it longer.
-     */
-    LIBRTC_API RTCNativeVideoHandle *rtc_video_frame_native(IVideoFrame *frame);
+    LIBRTC_API bool rtc_add_video_track_frame(MediaStreamTrack *track, const IVideoFrame *frame);
 
     /**
      * Creates a local audio track.

@@ -1,6 +1,5 @@
 use std::{
     any::Any,
-    cell::Cell,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
@@ -193,24 +192,26 @@ pub enum CaptureOutput {
 
 /// One captured display texture.
 ///
-/// Native references are valid only for the duration of
-/// [`FrameSink::on_frame`]. Converted frames can be retained with
-/// [`CapturedFrame::retain`] and safely used asynchronously.
-pub struct CapturedFrame<'a> {
-    texture: &'a ID3D11Texture2D,
-    device: &'a ID3D11Device,
-    device_context: &'a ID3D11DeviceContext,
-    keyed_mutex: Option<&'a IDXGIKeyedMutex>,
+/// Native frames are valid only for the duration of [`FrameSink::on_frame`].
+/// Converted frames expose an `Arc` texture that can be retained safely.
+pub struct CapturedFrame {
+    texture: CapturedTexture,
+    device: ID3D11Device,
+    device_context: ID3D11DeviceContext,
+    keyed_mutex: Option<IDXGIKeyedMutex>,
     width: u32,
     height: u32,
     dxgi_format: u32,
     pixel_format: CapturedPixelFormat,
     timestamp: Duration,
-    lease: Option<FrameLease>,
-    retained: Cell<bool>,
 }
 
-impl CapturedFrame<'_> {
+enum CapturedTexture {
+    Borrowed(ID3D11Texture2D),
+    Shared(Arc<ID3D11Texture2D>),
+}
+
+impl CapturedFrame {
     /// Width in pixels.
     pub fn width(&self) -> u32 {
         self.width
@@ -238,112 +239,83 @@ impl CapturedFrame<'_> {
 
     /// Captured D3D11 texture, without a CPU copy.
     pub fn texture(&self) -> &ID3D11Texture2D {
-        self.texture
+        match &self.texture {
+            CapturedTexture::Borrowed(texture) => texture,
+            CapturedTexture::Shared(texture) => texture,
+        }
     }
 
-    /// Raw `ID3D11Texture2D` pointer for native-frame FFI.
-    pub fn texture_raw(&self) -> *mut std::ffi::c_void {
-        self.texture.as_raw()
+    /// Returns the pooled texture for converted frames.
+    ///
+    /// Native Windows Graphics Capture frames return `None` because they
+    /// cannot be retained past the capture callback.
+    pub fn texture_arc(&self) -> Option<Arc<ID3D11Texture2D>> {
+        match &self.texture {
+            CapturedTexture::Borrowed(_) => None,
+            CapturedTexture::Shared(texture) => Some(texture.clone()),
+        }
     }
 
     /// D3D11 device that owns the texture.
     pub fn device(&self) -> &ID3D11Device {
-        self.device
-    }
-
-    /// Raw `ID3D11Device` pointer for native-frame FFI.
-    pub fn device_raw(&self) -> *mut std::ffi::c_void {
-        self.device.as_raw()
+        &self.device
     }
 
     /// D3D11 immediate context used by the capture worker.
     pub fn device_context(&self) -> &ID3D11DeviceContext {
-        self.device_context
+        &self.device_context
     }
+}
 
-    /// Retains the output slot for asynchronous use after the callback returns.
-    ///
-    /// Returns `None` for native Windows Graphics Capture frames because those
-    /// textures are only valid during the callback.
-    pub fn retain(&self) -> Option<FrameLease> {
-        let lease = self.lease.clone()?;
-        self.retained.set(true);
-        Some(lease)
-    }
+impl Drop for CapturedFrame {
+    fn drop(&mut self) {
+        let CapturedTexture::Shared(texture) = &self.texture else {
+            return;
+        };
+        if Arc::strong_count(texture) != 2 {
+            return;
+        }
 
-    /// Resets a shared output texture when a consumer rejects a retained frame.
-    ///
-    /// Call this before dropping the corresponding [`FrameLease`] when the
-    /// downstream consumer did not take ownership of the keyed mutex.
-    pub fn discard_shared(&self) {
-        if let Some(mutex) = self.keyed_mutex {
+        if let Some(mutex) = &self.keyed_mutex {
             unsafe {
-                let _ = mutex.AcquireSync(1, u32::MAX);
+                let _ = mutex.AcquireSync(1, 0);
                 let _ = mutex.ReleaseSync(0);
             }
         }
     }
 }
 
-impl Drop for CapturedFrame<'_> {
-    fn drop(&mut self) {
-        if !self.retained.get() && self.lease.is_some() {
-            self.discard_shared();
-        }
-    }
-}
-
-impl<'a> CapturedFrame<'a> {
-    fn from_native(frame: &'a mut Frame<'_>, timestamp: Duration) -> Self {
+impl CapturedFrame {
+    fn from_native(frame: &mut Frame<'_>, timestamp: Duration) -> Self {
         Self {
-            texture: frame.as_raw_texture(),
-            device: frame.device(),
-            device_context: frame.device_context(),
+            texture: CapturedTexture::Borrowed(frame.as_raw_texture().clone()),
+            device: frame.device().clone(),
+            device_context: frame.device_context().clone(),
             keyed_mutex: None,
             width: frame.width(),
             height: frame.height(),
             dxgi_format: frame.desc().Format.0 as u32,
             pixel_format: CapturedPixelFormat::Bgra8,
             timestamp,
-            lease: None,
-            retained: Cell::new(false),
         }
-    }
-}
-
-/// Keeps one converted output texture slot from being reused.
-///
-/// The slot is returned to the capture pool when the last clone is dropped.
-#[derive(Clone)]
-pub struct FrameLease {
-    _reference: Arc<SlotReference>,
-}
-
-struct SlotReference {
-    available: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Drop for SlotReference {
-    fn drop(&mut self) {
-        self.available.store(true, Ordering::Release);
     }
 }
 
 /// Receives captured frames directly from the Windows capture thread.
 ///
 /// `on_frame` must return quickly and must not block. It is called without an
-/// intermediate frame queue to keep latency bounded. A converted frame must be
-/// retained before it outlives the callback.
+/// intermediate frame queue to keep latency bounded. Converted frames can be
+/// retained by cloning [`CapturedFrame::texture_arc`].
 pub trait FrameSink: Send + Sync + 'static {
     /// Handles one captured frame.
-    fn on_frame(&self, frame: &CapturedFrame<'_>);
+    fn on_frame(&self, frame: &CapturedFrame);
 }
 
 impl<T> FrameSink for Arc<T>
 where
     T: FrameSink + ?Sized,
 {
-    fn on_frame(&self, frame: &CapturedFrame<'_>) {
+    fn on_frame(&self, frame: &CapturedFrame) {
         (**self).on_frame(frame);
     }
 }
@@ -358,7 +330,7 @@ where
 /// struct Sink;
 ///
 /// impl FrameSink for Sink {
-///     fn on_frame(&self, frame: &CapturedFrame<'_>) {
+///     fn on_frame(&self, frame: &CapturedFrame) {
 ///         let _texture = frame.texture();
 ///     }
 /// }
@@ -621,9 +593,8 @@ struct ConversionState {
 }
 
 struct OutputSlot {
-    texture: ID3D11Texture2D,
+    texture: Arc<ID3D11Texture2D>,
     keyed_mutex: Option<IDXGIKeyedMutex>,
-    available: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ConversionState {
@@ -645,16 +616,14 @@ impl ConversionState {
         })
     }
 
-    fn convert<'a>(
-        &'a mut self,
-        frame: &'a mut Frame<'_>,
+    fn convert(
+        &mut self,
+        frame: &mut Frame<'_>,
         timestamp: Duration,
-    ) -> Result<Option<CapturedFrame<'a>>> {
-        let Some(slot) = self
-            .slots
-            .iter_mut()
-            .find(|slot| slot.available.swap(false, Ordering::AcqRel))
-        else {
+    ) -> Result<Option<CapturedFrame>> {
+        let Some(slot) = self.slots.iter().find(|slot| {
+            is_uniquely_owned(&slot.texture) && acquire_writable(&slot.keyed_mutex).unwrap_or(false)
+        }) else {
             if !self.exhausted {
                 tracing::warn!("video conversion texture pool exhausted; dropping frames");
                 self.exhausted = true;
@@ -664,14 +633,6 @@ impl ConversionState {
         };
 
         self.exhausted = false;
-
-        if let Some(mutex) = &slot.keyed_mutex {
-            unsafe {
-                mutex
-                    .AcquireSync(0, u32::MAX)
-                    .map_err(|error| CaptureError::Conversion(error.to_string()))?;
-            }
-        }
 
         if let Err(error) = self
             .converter
@@ -683,8 +644,6 @@ impl ConversionState {
                 }
             }
 
-            slot.available.store(true, Ordering::Release);
-
             return Err(CaptureError::Conversion(error.to_string()));
         }
 
@@ -694,31 +653,67 @@ impl ConversionState {
             if let Some(mutex) = &slot.keyed_mutex
                 && let Err(error) = mutex.ReleaseSync(1)
             {
-                slot.available.store(true, Ordering::Release);
-
                 return Err(CaptureError::Conversion(error.to_string()));
             }
         }
 
-        let lease = FrameLease {
-            _reference: Arc::new(SlotReference {
-                available: slot.available.clone(),
-            }),
-        };
-
         Ok(Some(CapturedFrame {
-            texture: &slot.texture,
-            device: frame.device(),
-            device_context: frame.device_context(),
-            keyed_mutex: slot.keyed_mutex.as_ref(),
+            texture: CapturedTexture::Shared(slot.texture.clone()),
+            device: frame.device().clone(),
+            device_context: frame.device_context().clone(),
+            keyed_mutex: slot.keyed_mutex.clone(),
             width: self.output.width,
             height: self.output.height,
             dxgi_format: self.output.format.dxgi_format().0 as u32,
             pixel_format: self.output.format,
             timestamp,
-            lease: Some(lease),
-            retained: Cell::new(false),
         }))
+    }
+}
+
+fn is_uniquely_owned<T>(value: &Arc<T>) -> bool {
+    Arc::strong_count(value) == 1
+}
+
+fn acquire_writable(mutex: &Option<IDXGIKeyedMutex>) -> Result<bool> {
+    let Some(mutex) = mutex else {
+        return Ok(true);
+    };
+    unsafe {
+        if mutex.AcquireSync(0, 0).is_ok() {
+            return Ok(true);
+        }
+
+        // No external Arc owns this slot, so a key left at the consumer value
+        // is stale. Return it to the producer before reusing the texture.
+        if mutex.AcquireSync(1, 0).is_ok() {
+            let _ = mutex.ReleaseSync(0);
+            tracing::debug!("recovered shared texture slot with a stale consumer key");
+            return mutex
+                .AcquireSync(0, 0)
+                .map(|_| true)
+                .map_err(|error| CaptureError::Conversion(error.to_string()));
+        }
+    }
+
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_uniquely_owned;
+    use std::sync::Arc;
+
+    #[test]
+    fn texture_slot_is_reused_only_after_every_clone_is_dropped() {
+        let texture = Arc::new(1_u8);
+        assert!(is_uniquely_owned(&texture));
+
+        let retained = texture.clone();
+        assert!(!is_uniquely_owned(&texture));
+
+        drop(retained);
+        assert!(is_uniquely_owned(&texture));
     }
 }
 
@@ -767,9 +762,8 @@ impl OutputSlot {
         };
 
         Ok(Self {
-            texture,
+            texture: Arc::new(texture),
             keyed_mutex,
-            available: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         })
     }
 }

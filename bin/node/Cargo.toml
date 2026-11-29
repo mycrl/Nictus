@@ -13,6 +13,7 @@ path = "src/main.rs"
 anyhow = { workspace = true }
 capture = { workspace = true }
 clap = { workspace = true }
+codec = { workspace = true }
 futures-channel = "0.3"
 futures-util = { workspace = true }
 input = { workspace = true }
