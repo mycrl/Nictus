@@ -145,3 +145,5 @@ pub fn default_decoder_codec() -> Option<VideoCodecId> {
         .or_else(|| codecs.iter().find(|codec| codec.decoder_available))
         .map(|codec| codec.id)
 }
+
+mod new {}
