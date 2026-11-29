@@ -225,6 +225,7 @@ impl HardwareResources {
                 &mut *((&mut *((&mut *resources.source_device).data as *mut AVHWDeviceContext))
                     .hwctx as *mut AVD3D11VADeviceContext)
             };
+
             context.device = raw_device as *mut FFID3D11Device;
             context.BindFlags = bind_flags;
 
@@ -241,6 +242,7 @@ impl HardwareResources {
         {
             let frames =
                 unsafe { &mut *((&mut *resources.source_frames).data as *mut AVHWFramesContext) };
+
             frames.format = AV_PIX_FMT_D3D11;
             frames.sw_format = AV_PIX_FMT_NV12;
             frames.width = width as i32;
@@ -358,6 +360,7 @@ impl EncoderContext {
         let codec = unsafe {
             avcodec_find_encoder_by_name(CString::new(options.codec.codec_name()).unwrap().as_ptr())
         };
+
         if codec.is_null() {
             return Err(VideoEncoderError::CodecNotFound);
         }
@@ -386,6 +389,7 @@ impl EncoderContext {
         let this = Self { context, hardware };
         {
             let context = unsafe { &mut *this.context };
+
             context.max_b_frames = 0;
             context.flags |= AV_CODEC_FLAG_LOW_DELAY as i32;
             context.width = options.width as i32;
@@ -404,8 +408,10 @@ impl EncoderContext {
                     VideoCodec::Qsv(_) => AV_PIX_FMT_QSV,
                     _ => AV_PIX_FMT_D3D11,
                 };
+
                 context.hw_device_ctx =
                     unsafe { av_buffer_ref(hardware.device_context(options.codec)) };
+
                 context.hw_frames_ctx =
                     unsafe { av_buffer_ref(hardware.frames_context(options.codec)) };
 
@@ -426,6 +432,7 @@ impl EncoderContext {
         for (key, value) in options.codec.codec_options() {
             codec_options.insert(key, value);
         }
+
         if unsafe { avcodec_open2(this.context, codec, codec_options.as_mut_raw()) } < 0 {
             return Err(VideoEncoderError::OpenCodec);
         }
@@ -453,6 +460,45 @@ impl Drop for EncoderContext {
                 avcodec_free_context(&mut self.context);
             }
         }
+    }
+}
+
+unsafe extern "C" fn texture_free_callback(opaque: *mut c_void, _data: *mut u8) {
+    if !opaque.is_null() {
+        unsafe {
+            drop(Box::from_raw(opaque.cast::<Arc<TextureLease>>()));
+        }
+    }
+}
+
+impl VideoFramePayload {
+    fn software_planes(&self, width: u32, height: u32) -> Option<([*const u8; 3], [i32; 3])> {
+        let Self::Software { data, strides } = self else {
+            return None;
+        };
+
+        let chroma_width = width / 2;
+        let chroma_height = height as usize / 2;
+        if strides[0] < width
+            || strides[1] < chroma_width
+            || strides[2] < chroma_width
+            || strides.iter().any(|stride| *stride > i32::MAX as u32)
+        {
+            return None;
+        }
+
+        let y_len = strides[0] as usize * height as usize;
+        let v_offset = y_len + strides[1] as usize * chroma_height;
+        if data.len() < v_offset + strides[2] as usize * chroma_height {
+            return None;
+        }
+
+        Some((
+            [data.as_ptr(), unsafe { data.as_ptr().add(y_len) }, unsafe {
+                data.as_ptr().add(v_offset)
+            }],
+            strides.map(|stride| stride as i32),
+        ))
     }
 }
 
@@ -669,6 +715,7 @@ impl VideoEncoder {
                     .context
                     .hardware_mut()
                     .ok_or(VideoEncoderError::CreateHardwareDevice)?;
+
                 let lease = hardware.import(
                     Arc::clone(texture),
                     *array_index,
@@ -687,6 +734,7 @@ impl VideoEncoder {
                     source_frame_mut.extended_data = source_frame_mut.data.as_mut_ptr();
                     source_frame_mut.hw_frames_ctx =
                         unsafe { av_buffer_ref(hardware.source_frames()) };
+
                     if source_frame_mut.hw_frames_ctx.is_null() {
                         return Err(VideoEncoderError::ReferenceHardwareFrames);
                     }
@@ -890,44 +938,5 @@ impl Drop for VideoEncoder {
                 av_packet_free(&mut self.packet);
             }
         }
-    }
-}
-
-unsafe extern "C" fn texture_free_callback(opaque: *mut c_void, _data: *mut u8) {
-    if !opaque.is_null() {
-        unsafe {
-            drop(Box::from_raw(opaque.cast::<Arc<TextureLease>>()));
-        }
-    }
-}
-
-impl VideoFramePayload {
-    fn software_planes(&self, width: u32, height: u32) -> Option<([*const u8; 3], [i32; 3])> {
-        let Self::Software { data, strides } = self else {
-            return None;
-        };
-
-        let chroma_width = width / 2;
-        let chroma_height = height as usize / 2;
-        if strides[0] < width
-            || strides[1] < chroma_width
-            || strides[2] < chroma_width
-            || strides.iter().any(|stride| *stride > i32::MAX as u32)
-        {
-            return None;
-        }
-
-        let y_len = strides[0] as usize * height as usize;
-        let v_offset = y_len + strides[1] as usize * chroma_height;
-        if data.len() < v_offset + strides[2] as usize * chroma_height {
-            return None;
-        }
-
-        Some((
-            [data.as_ptr(), unsafe { data.as_ptr().add(y_len) }, unsafe {
-                data.as_ptr().add(v_offset)
-            }],
-            strides.map(|stride| stride as i32),
-        ))
     }
 }

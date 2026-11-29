@@ -272,6 +272,7 @@ impl Drop for CapturedFrame {
         let CapturedTexture::Shared(texture) = &self.texture else {
             return;
         };
+
         if Arc::strong_count(texture) != 2 {
             return;
         }
@@ -626,6 +627,7 @@ impl ConversionState {
         }) else {
             if !self.exhausted {
                 tracing::warn!("video conversion texture pool exhausted; dropping frames");
+
                 self.exhausted = true;
             }
 
@@ -679,6 +681,7 @@ fn acquire_writable(mutex: &Option<IDXGIKeyedMutex>) -> Result<bool> {
     let Some(mutex) = mutex else {
         return Ok(true);
     };
+
     unsafe {
         if mutex.AcquireSync(0, 0).is_ok() {
             return Ok(true);
@@ -688,7 +691,9 @@ fn acquire_writable(mutex: &Option<IDXGIKeyedMutex>) -> Result<bool> {
         // is stale. Return it to the producer before reusing the texture.
         if mutex.AcquireSync(1, 0).is_ok() {
             let _ = mutex.ReleaseSync(0);
+
             tracing::debug!("recovered shared texture slot with a stale consumer key");
+
             return mutex
                 .AcquireSync(0, 0)
                 .map(|_| true)

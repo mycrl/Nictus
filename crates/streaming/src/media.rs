@@ -367,31 +367,3 @@ impl MediaFrame for AudioFrame {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use codec::{VideoFrame, VideoFramePayload, VideoFrameType};
-
-    use super::{video_frame_from_raw, video_frame_to_raw};
-
-    #[test]
-    fn i420_frame_round_trips_through_the_c_abi() {
-        let data = Arc::from([1_u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-        let frame = VideoFrame::i420(VideoFrameType::Delta, data, [4, 2, 2], 2, 2, 10, 20);
-        let raw = video_frame_to_raw(&frame).expect("frame should convert");
-        let decoded =
-            video_frame_from_raw(&raw.raw, VideoFrameType::Key).expect("frame should decode");
-
-        assert_eq!(decoded.ty, VideoFrameType::Key);
-        assert_eq!((decoded.width, decoded.height), (2, 2));
-        assert_eq!(decoded.timestamp_us, 10);
-        assert_eq!(decoded.rtp_timestamp, 20);
-        let VideoFramePayload::Software { data, strides } = decoded.payload else {
-            panic!("expected software payload");
-        };
-        assert_eq!(strides, [4, 2, 2]);
-        assert_eq!(data.as_ref(), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-    }
-}

@@ -99,10 +99,12 @@ impl AudioCaptureOptions {
     /// Returns the number of PCM frames in one output chunk.
     pub fn chunk_frames(&self) -> Result<u32, AudioCaptureError> {
         self.validate()?;
+
         let frames = u64::from(self.sample_rate)
             .checked_mul(u64::from(self.frame_duration_ms))
             .ok_or(AudioCaptureError::InvalidOptions("chunk is too large"))?
             / 1000;
+
         if frames == 0 {
             return Err(AudioCaptureError::InvalidOptions(
                 "frame duration contains no PCM frames",

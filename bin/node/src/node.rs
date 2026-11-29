@@ -51,7 +51,7 @@ impl Node {
             &websocket_url,
             config.server.name.clone(),
             VideoCapabilities {
-                codecs: streaming::codec::available_video_codecs()
+                codecs: streaming::codec::VideoCodecCatalog::available()
                     .into_iter()
                     .filter(|codec| codec.encoder_available)
                     .map(|codec| match codec.id {

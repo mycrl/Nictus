@@ -13,8 +13,8 @@ use capture::{
     CaptureOutput, CapturedFrame, CapturedPixelFormat, FrameSink, ScalingMode, VideoOutput,
     list_audio_devices,
 };
-use codec::{AudioFrame, VideoFrame, VideoFrameType};
 
+use codec::{AudioFrame, VideoFrame, VideoFrameType};
 use futures_util::{SinkExt, StreamExt};
 use gateway::{
     RTCIceCandidate as RpcIceCandidate, RTCSessionDescription as RpcSessionDescription,
@@ -41,6 +41,7 @@ use crate::{config::Config, monitor::Monitor};
 
 const INPUT_CHANNEL: &str = "input";
 const INPUT_QUEUE: usize = 256;
+
 /// Floor reported to WebRTC so congestion control can reduce below the selected
 /// maximum bitrate.
 const MIN_VIDEO_BITRATE_BPS: u32 = 500_000;
@@ -62,6 +63,7 @@ impl Session {
             .spawn({
                 let config = config.clone();
                 let thread_session_id = session_id.clone();
+
                 move || {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()

@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    codec::{VideoCodecConfig, VideoCodecId, create_decoder_factory, create_encoder_factory},
+    codec::{IDecoderFactoryHandle, IEncoderFactoryHandle, VideoCodecConfig, VideoCodecId},
     cxx::{BundelPolicy, IceTransportPolicy, RtcpMuxPolicy},
     description::{
         CreateDescriptionError, CreateDescriptionKind, RTCSessionDescription, SetDescriptionError,
@@ -272,7 +272,7 @@ impl RTCPeerConnection {
     /// `observer` is called from WebRTC threads and must not block or call
     /// back into the connection. `codecs` selects the encoder and decoder
     /// independently; leave either side `None` when that video direction is
-    /// unused. Use [`codec::available_video_codecs`] to discover which Rust
+    /// unused. Use [`codec::VideoCodecCatalog::available`] to discover which Rust
     /// codecs this build can use. This call initializes librtc's SSL state when
     /// [`crate::initialize`] has not run. It does not install the log hook and
     /// does not check [`crate::ABI_VERSION`].
@@ -366,12 +366,14 @@ impl RTCPeerConnection {
             size: std::mem::size_of::<crate::cxx::RTCVideoCodecImplementation>(),
             encoder: codecs
                 .encoder
-                .map(|codec| create_encoder_factory(codec).ok_or(RTCError::CodecUnavailable(codec)))
+                .map(|codec| {
+                    IEncoderFactoryHandle::create(codec).ok_or(RTCError::CodecUnavailable(codec))
+                })
                 .transpose()?
                 .unwrap_or(ptr::null_mut()),
             decoder: codecs
                 .decoder
-                .map(create_decoder_factory)
+                .map(IDecoderFactoryHandle::create)
                 .unwrap_or(ptr::null_mut()),
         };
 

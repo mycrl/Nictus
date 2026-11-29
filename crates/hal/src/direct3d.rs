@@ -38,9 +38,10 @@ impl HardwareDevice {
             HardwareBackend::Nvidia => NVIDIA_VENDOR_ID,
             HardwareBackend::Intel => INTEL_VENDOR_ID,
         };
+
+        let mut index = 0;
         let factory: IDXGIFactory1 =
             unsafe { CreateDXGIFactory1() }.map_err(|_| HardwareError::CreateDevice)?;
-        let mut index = 0;
 
         loop {
             let adapter = match unsafe { factory.EnumAdapters1(index) } {
@@ -50,9 +51,12 @@ impl HardwareDevice {
                 }
                 Err(_) => return Err(HardwareError::CreateDevice),
             };
+
             let description =
                 unsafe { adapter.GetDesc1() }.map_err(|_| HardwareError::CreateDevice)?;
+
             index += 1;
+
             if description.VendorId != vendor {
                 continue;
             }
@@ -113,6 +117,7 @@ impl EncoderHardware {
             .imported
             .get(&key)
             .expect("imported texture was inserted");
+
         let keyed_mutex = imported.keyed_mutex.clone();
         if let Some(mutex) = &keyed_mutex {
             unsafe {
@@ -172,6 +177,7 @@ fn import_texture(
 ) -> Result<ImportedTexture, HardwareError> {
     let producer_device =
         unsafe { producer.GetDevice() }.map_err(|_| HardwareError::OpenSharedTexture)?;
+
     if producer_device.as_raw() == device.as_raw() {
         let keyed_mutex = keyed_mutex(producer, description)?;
 
@@ -189,6 +195,7 @@ fn import_texture(
     let resource = producer
         .cast::<IDXGIResource1>()
         .map_err(|_| HardwareError::OpenSharedTexture)?;
+
     let handle = unsafe {
         resource.CreateSharedHandle(
             None,
@@ -197,13 +204,16 @@ fn import_texture(
         )
     }
     .map_err(|_| HardwareError::OpenSharedTexture)?;
+
     let device1 = device
         .cast::<ID3D11Device1>()
         .map_err(|_| HardwareError::OpenSharedTexture)?;
+
     let texture = unsafe { device1.OpenSharedResource1::<Texture>(handle) };
     unsafe {
         let _ = CloseHandle(handle);
     }
+
     let texture = texture.map_err(|_| HardwareError::OpenSharedTexture)?;
     let keyed_mutex = if description.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32 != 0
     {

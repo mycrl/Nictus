@@ -22,6 +22,8 @@
 //! }
 //! ```
 
+mod direct3d;
+
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -30,10 +32,13 @@ use std::{
 };
 
 use thiserror::Error;
-use windows::Win32::Graphics::{Direct3D11::ID3D11Device, Dxgi::IDXGIKeyedMutex};
-use windows::core::Interface;
-
-mod d3d11;
+use windows::{
+    Win32::Graphics::{
+        Direct3D11::{D3D11_BIND_RENDER_TARGET, ID3D11Device},
+        Dxgi::IDXGIKeyedMutex,
+    },
+    core::Interface,
+};
 
 pub use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D as Texture;
 
@@ -90,7 +95,7 @@ impl HardwareDevice {
 
     /// Returns the D3D11 bind flags required by the encoder's device context.
     pub fn bind_flags(&self) -> u32 {
-        windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET.0 as u32
+        D3D11_BIND_RENDER_TARGET.0 as u32
     }
 }
 
