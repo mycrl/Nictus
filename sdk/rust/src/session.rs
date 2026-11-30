@@ -140,7 +140,7 @@ impl MediaSessionConfig {
         }
     }
 
-    fn validate(&self, session: &Session) -> Result<()> {
+    pub(crate) fn validate(&self, session: &Session) -> Result<()> {
         if session.settings.resolution.width == 0 || session.settings.resolution.height == 0 {
             return Err(MediaSessionError::InvalidResolution);
         }
@@ -611,9 +611,6 @@ pub async fn create_media_session<H>(
 where
     H: MediaSessionSignaling + 'static,
 {
-    crate::ensure_initialized()?;
-    config.validate(&session)?;
-
     let monitor = config.monitor.clone();
     let signaling: Arc<dyn MediaSessionSignaling> = Arc::new(signaling);
     let input = config

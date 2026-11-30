@@ -69,12 +69,15 @@ impl Nictus {
     /// implementation.
     pub async fn create_media_session<H>(
         config: session::MediaSessionConfig,
-        gateway_session: gateway::Session,
+        session: gateway::Session,
         signaling: H,
     ) -> session::Result<session::MediaSession>
     where
         H: session::MediaSessionSignaling + 'static,
     {
-        session::create_media_session(config, gateway_session, signaling).await
+        ensure_initialized()?;
+        config.validate(&session)?;
+
+        session::create_media_session(config, session, signaling).await
     }
 }
