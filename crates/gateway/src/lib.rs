@@ -1,10 +1,13 @@
-//! Gateway protocol used by Nictus nodes, the router, and browsers.
+//! Transport-neutral gateway protocol used by Nictus nodes, the router, and
+//! browsers.
 //!
-//! Physical TCP and WebSocket connections use yamux. Every protorpc request
-//! gets its own yamux stream, and protorpc routes requests by protocol service
-//! and method names.
+//! Native callers own their physical connection, multiplexing, and connection
+//! lifecycle. They pass byte streams through protorpc
+//! [`IOStream`](protorpc::transport::IOStream) values and implement protorpc
+//! [`Transport`](protorpc::transport::Transport) when a service needs to open
+//! a new stream.
 //!
-//! Protocol buffer types are an implementation detail. Public APIs use the
+//! Protocol buffer types are private implementation details. Public APIs use the
 //! Rust types in this module.
 
 #[cfg(target_arch = "wasm32")]
@@ -17,7 +20,10 @@ pub mod node;
 pub mod server;
 
 #[cfg(not(target_arch = "wasm32"))]
-mod socket;
+pub mod transport;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use transport::NodeTransport;
 
 mod proto {
     #![allow(
@@ -41,85 +47,9 @@ pub use browser::Gateway;
 use futures_util::Stream;
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-};
-
-#[cfg(not(target_arch = "wasm32"))]
-use futures_util::future::poll_fn;
-
-#[cfg(not(target_arch = "wasm32"))]
-use protorpc::{RpcServiceBuilder, routers::Routes};
-
-use protorpc::{
-    result::IoResult,
-    transport::{IOStream, Transport},
-};
+use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
-use tokio_yamux::Control;
-
-/// One service tree associated with one physical yamux connection.
-#[cfg(not(target_arch = "wasm32"))]
-struct Router {
-    routes: Arc<Routes>,
-    task: Pin<Box<dyn Future<Output = ()> + Send>>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Router {
-    async fn start<S>(context: S::Context) -> Self
-    where
-        S: RpcServiceBuilder<Output = ()> + Send + Sync + 'static,
-        S::Context: Send + 'static,
-    {
-        let routes = Arc::new(Routes::new());
-
-        let routes_ = routes.clone();
-        let mut task: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
-            routes_.start_service::<S>(context).await;
-        });
-
-        poll_fn(|ctx: &mut Context<'_>| {
-            let _ = task.as_mut().poll(ctx);
-
-            Poll::Ready(())
-        })
-        .await;
-
-        Self { routes, task }
-    }
-}
-
-/// Opens one yamux stream for every protorpc request.
-#[derive(Clone)]
-pub(crate) struct YamuxTransport {
-    control: Control,
-}
-
-impl YamuxTransport {
-    pub(crate) fn new(control: Control) -> Self {
-        Self { control }
-    }
-}
-
-#[cfg_attr(target_family = "wasm", protorpc::async_trait(?Send))]
-#[cfg_attr(not(target_family = "wasm"), protorpc::async_trait)]
-impl Transport for YamuxTransport {
-    async fn create_stream(&self, _id: u128) -> IoResult<IOStream> {
-        let stream = self
-            .control
-            .clone()
-            .open_stream()
-            .await
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
-
-        Ok(stream.into())
-    }
-}
 
 /// A video codec supported by the host.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
@@ -487,6 +417,39 @@ impl TryFrom<proto::Node> for Node {
     }
 }
 
+/// One cached browser preview image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    /// JPEG image bytes.
+    pub jpeg: Vec<u8>,
+    /// Monotonic revision assigned by the gateway.
+    pub revision: u64,
+}
+
+impl From<Snapshot> for proto::Snapshot {
+    fn from(snapshot: Snapshot) -> Self {
+        Self {
+            jpeg: snapshot.jpeg,
+            revision: snapshot.revision,
+        }
+    }
+}
+
+impl TryFrom<proto::Snapshot> for Snapshot {
+    type Error = String;
+
+    fn try_from(snapshot: proto::Snapshot) -> Result<Self, Self::Error> {
+        if snapshot.jpeg.is_empty() {
+            return Err("snapshot image is empty".to_owned());
+        }
+
+        Ok(Self {
+            jpeg: snapshot.jpeg,
+            revision: snapshot.revision,
+        })
+    }
+}
+
 /// Server-created immutable session metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -499,6 +462,54 @@ pub struct Session {
     pub settings: VideoSettings,
     /// ICE servers shared by both peers.
     pub ice_servers: Vec<RTCIceServer>,
+}
+
+/// Public session metadata exposed to browser occupancy discovery.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfo {
+    /// Stable session identifier.
+    pub id: String,
+    /// Host node identifier.
+    pub node: String,
+    /// Browser-selected settings.
+    pub settings: VideoSettings,
+}
+
+impl From<&Session> for SessionInfo {
+    fn from(session: &Session) -> Self {
+        Self {
+            id: session.id.clone(),
+            node: session.node.clone(),
+            settings: session.settings.clone(),
+        }
+    }
+}
+
+impl From<SessionInfo> for proto::SessionInfo {
+    fn from(session: SessionInfo) -> Self {
+        Self {
+            id: session.id,
+            node: session.node,
+            settings: Some(session.settings.into()),
+        }
+    }
+}
+
+impl TryFrom<proto::SessionInfo> for SessionInfo {
+    type Error = String;
+
+    fn try_from(session: proto::SessionInfo) -> Result<Self, Self::Error> {
+        let settings = session
+            .settings
+            .ok_or_else(|| "session video settings are missing".to_owned())?;
+
+        Ok(Self {
+            id: session.id,
+            node: session.node,
+            settings: settings.try_into()?,
+        })
+    }
 }
 
 impl From<Session> for proto::SessionServerMessage {
@@ -849,14 +860,14 @@ pub type SessionFuture =
 ///
 /// ```no_run
 /// use futures_util::stream;
-/// use nictus_rpc::{Session, SessionFuture, SessionHandler, SignalInput};
+/// use nictus_gateway::{Session, SessionFuture, SessionHandler, SignalInput};
 ///
 /// struct Handler;
 ///
 /// impl SessionHandler for Handler {
 ///     fn on_session(&self, _session: Session, _input: SignalInput) -> SessionFuture {
 ///         Box::pin(async {
-///             Ok(Box::pin(stream::empty()) as nictus_rpc::SignalOutput)
+///             Ok(Box::pin(stream::empty()) as nictus_gateway::SignalOutput)
 ///         })
 ///     }
 /// }

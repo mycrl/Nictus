@@ -82,7 +82,7 @@ pub enum KeyState {
     Up,
 }
 
-/// One keyboard event accepted by [`crate::Input::send_keys`].
+/// One keyboard event accepted by [`crate::Input::send`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyboardEvent {

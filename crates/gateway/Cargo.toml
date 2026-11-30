@@ -3,7 +3,7 @@ name = "nictus-gateway"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Gateway protocol for Nictus"
+description = "Transport-neutral gateway protocol for Nictus"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -17,14 +17,7 @@ tokio-stream = "0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 anyhow = { workspace = true }
-axum = { version = "0.8", features = ["ws"] }
 tokio = { workspace = true }
-tokio-tungstenite = { version = "0.29", features = [
-    "connect",
-    "rustls-tls-webpki-roots",
-] }
-tokio-yamux = { workspace = true }
-tracing = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom-04 = { package = "getrandom", version = "0.4", features = [

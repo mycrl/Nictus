@@ -5,10 +5,11 @@ import { useNavigate } from "react-router-dom";
 import {
     type Node,
     type NodeEvent,
+    type SessionInfo,
     type VideoCodec,
     type VideoResolution,
     type VideoSettings,
-} from "@nictus/gateway";
+} from "@nictus/streaming";
 import { LanguageSwitcher } from "../components/LanguageSwitcher";
 import { gatewayClient } from "../services/gateway";
 
@@ -19,6 +20,7 @@ export default function NodesPage() {
     const { i18n, t } = useTranslation();
     const navigate = useNavigate();
     const [nodes, setNodes] = useState<Node[]>([]);
+    const [sessions, setSessions] = useState<SessionInfo[]>([]);
     const [error, setError] = useState<string>();
     const [connecting, setConnecting] = useState<string>();
     const [loaded, setLoaded] = useState(false);
@@ -120,6 +122,23 @@ export default function NodesPage() {
         };
     }, []);
 
+    useEffect(() => {
+        let active = true;
+
+        void gatewayClient
+            .getSessions()
+            .then((current) => {
+                if (active) {
+                    setSessions(current);
+                }
+            })
+            .catch(() => {});
+
+        return () => {
+            active = false;
+        };
+    }, []);
+
     const connect = async (node: Node, settings: VideoSettings) => {
         setConnecting(node.id);
         setError(undefined);
@@ -129,8 +148,9 @@ export default function NodesPage() {
                 node: node.id,
                 settings,
             });
-            navigate(`/stream/${session.id}`);
+            navigate(`/stream/${session.session.id}`);
         } catch (reason) {
+            await gatewayClient.getSessions().then(setSessions).catch(() => {});
             setError(String(reason));
         } finally {
             setConnecting(undefined);
@@ -141,6 +161,7 @@ export default function NodesPage() {
         lastSync?.toLocaleTimeString(i18n.resolvedLanguage ?? "en", {
             hour12: false,
         }) ?? "--:--:--";
+    const occupiedNodes = new Map(sessions.map((session) => [session.node, session]));
 
     return (
         <main className='min-h-screen bg-[#080a0b] font-mono text-zinc-200 selection:bg-amber-400 selection:text-black'>
@@ -152,6 +173,9 @@ export default function NodesPage() {
                         </h1>
                         <span className='text-[11px] text-zinc-500'>
                             {nodes.length} {t("nodes.metric.nodes")}
+                        </span>
+                        <span className='text-[11px] text-zinc-500'>
+                            {sessions.length} {t("nodes.metric.sessions")}
                         </span>
                     </div>
 
@@ -190,6 +214,7 @@ export default function NodesPage() {
                                     key={node.id}
                                     node={node}
                                     snapshot={snapshots.get(node.id)}
+                                    session={occupiedNodes.get(node.id)}
                                     connecting={connecting === node.id}
                                     onConnect={connect}
                                 />
@@ -217,11 +242,12 @@ function snapshotMime(snapshot: Uint8Array): string {
 interface NodeRowProps {
     node: Node;
     snapshot?: string;
+    session?: SessionInfo;
     connecting: boolean;
     onConnect: (node: Node, settings: VideoSettings) => Promise<void>;
 }
 
-function NodeRow({ node, snapshot, connecting, onConnect }: NodeRowProps) {
+function NodeRow({ node, snapshot, session, connecting, onConnect }: NodeRowProps) {
     const { t } = useTranslation();
     const [codec, setCodec] = useState<VideoCodec>(node.capabilities.codecs[0] ?? "h264");
     const [resolutionIndex, setResolutionIndex] = useState(0);
@@ -244,10 +270,11 @@ function NodeRow({ node, snapshot, connecting, onConnect }: NodeRowProps) {
         selectedFps !== undefined &&
         selectedFps > 0 &&
         bitrateKbps > 0 &&
+        !session &&
         !connecting;
 
     const connect = () => {
-        if (!selectedCodec || !selectedResolution || !selectedFps) {
+        if (session || !selectedCodec || !selectedResolution || !selectedFps) {
             return;
         }
 
@@ -278,12 +305,24 @@ function NodeRow({ node, snapshot, connecting, onConnect }: NodeRowProps) {
 
                 <div className='min-w-0 flex-1'>
                     <div className='flex min-w-0 items-center gap-2'>
-                        <span className='h-1.5 w-1.5 shrink-0 bg-emerald-400' />
+                        <span
+                            className={`h-1.5 w-1.5 shrink-0 ${session ? "bg-amber-400" : "bg-emerald-400"}`}
+                        />
                         <h2 className='truncate font-sans text-sm font-semibold text-zinc-100'>
                             {node.name}
                         </h2>
+                        {session && (
+                            <span className='shrink-0 border border-amber-900 bg-amber-950/40 px-1.5 py-0.5 text-[9px] tracking-[0.12em] text-amber-300 uppercase'>
+                                {t("nodes.occupied")}
+                            </span>
+                        )}
                     </div>
                     <p className='mt-0.5 truncate text-[10px] text-zinc-600'>{node.id}</p>
+                    {session && (
+                        <p className='mt-0.5 truncate text-[10px] text-amber-500/80'>
+                            {t("nodes.session")}: {session.id}
+                        </p>
+                    )}
                     <div className='mt-1 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-zinc-500'>
                         <span>
                             {t("nodes.codec")}:{" "}
@@ -313,7 +352,7 @@ function NodeRow({ node, snapshot, connecting, onConnect }: NodeRowProps) {
                         aria-label={t("nodes.codec")}
                         className={`${fieldClass} w-24`}
                         value={selectedCodec ?? ""}
-                        disabled={node.capabilities.codecs.length === 0}
+                        disabled={Boolean(session) || node.capabilities.codecs.length === 0}
                         onChange={(event) => setCodec(event.target.value as VideoCodec)}
                     >
                         {node.capabilities.codecs.map((value) => (
@@ -329,7 +368,7 @@ function NodeRow({ node, snapshot, connecting, onConnect }: NodeRowProps) {
                         value={
                             node.capabilities.resolutions.length > 0 ? selectedResolutionIndex : ""
                         }
-                        disabled={node.capabilities.resolutions.length === 0}
+                        disabled={Boolean(session) || node.capabilities.resolutions.length === 0}
                         onChange={(event) => setResolutionIndex(Number(event.target.value))}
                     >
                         {node.capabilities.resolutions.map((resolution, index) => (
@@ -343,7 +382,7 @@ function NodeRow({ node, snapshot, connecting, onConnect }: NodeRowProps) {
                         aria-label={t("nodes.frameRate")}
                         className={`${fieldClass} w-20`}
                         value={selectedFps ?? ""}
-                        disabled={node.capabilities.frameRates.length === 0}
+                        disabled={Boolean(session) || node.capabilities.frameRates.length === 0}
                         onChange={(event) => setFps(Number(event.target.value))}
                     >
                         {node.capabilities.frameRates.map((value) => (
@@ -360,6 +399,7 @@ function NodeRow({ node, snapshot, connecting, onConnect }: NodeRowProps) {
                             type='number'
                             min={1}
                             value={bitrateKbps}
+                            disabled={Boolean(session)}
                             onChange={(event) => setBitrateKbps(Number(event.target.value))}
                         />
                         <span className='pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 text-[8px] text-zinc-600'>
@@ -372,7 +412,11 @@ function NodeRow({ node, snapshot, connecting, onConnect }: NodeRowProps) {
                         type='submit'
                         disabled={!canConnect}
                     >
-                        {connecting ? t("nodes.negotiating") : t("nodes.connect")}
+                        {session
+                            ? t("nodes.occupied")
+                            : connecting
+                              ? t("nodes.negotiating")
+                              : t("nodes.connect")}
                     </button>
                 </form>
             </div>

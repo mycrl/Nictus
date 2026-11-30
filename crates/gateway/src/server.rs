@@ -1,54 +1,59 @@
-//! Gateway transport, WebSocket connections, and HTTP preview routes.
+//! Gateway protocol services over an externally managed protorpc router.
 
 use std::{
-    future::Future,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
-use anyhow::{Context as AnyhowContext, Result};
-use axum::{
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path, State, WebSocketUpgrade},
-    http::{HeaderValue, StatusCode, header},
-    response::IntoResponse,
-    routing::{MethodRouter, get},
-};
-
-use futures_util::{Stream, StreamExt, stream::FuturesUnordered};
-use protorpc::{request::Request, response::Response, result::RpcError};
+use anyhow::Result;
+use futures_util::{Stream, StreamExt};
+use protorpc::{request::Request, response::Response, result::RpcError, routers::Routes};
 use tokio::sync::{
-    mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    mpsc::{UnboundedSender, unbounded_channel},
     oneshot,
 };
 
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tokio_yamux::{Config, Session as YamuxSession};
+
+pub use crate::NodeTransport;
 
 use crate::{
-    BrowserSessionMessage, GatewayFault, HostSessionMessage, Node, NodeEvent, Router, Session,
-    SessionParams, SessionServerMessage, VideoCapabilities, YamuxTransport, proto,
-    socket::{self, WebSocketIo},
+    BrowserSessionMessage, GatewayFault, HostSessionMessage, Node, NodeEvent, Session, SessionInfo,
+    SessionParams, SessionServerMessage, Snapshot, VideoCapabilities, proto,
 };
 
-static NEXT_BROWSER_ID: AtomicU64 = AtomicU64::new(1);
+const MAX_SNAPSHOT_BYTES: usize = 1024 * 1024;
 
-/// A cloneable handle for opening gateway calls to one node.
-#[derive(Clone)]
-pub struct NodeTransport {
-    transport: YamuxTransport,
+/// Serves the node control RPCs over an external protorpc router.
+pub async fn serve_node_control<S>(
+    routes: Arc<Routes>,
+    service: Arc<S>,
+    transport: NodeTransport,
+    registered: Arc<Mutex<Option<String>>>,
+) where
+    S: Service,
+{
+    routes
+        .start_service::<proto::server::NodeControlServer<_>>(NodeControlContext {
+            service,
+            transport,
+            registered,
+        })
+        .await;
 }
 
-/// One immutable cached preview revision.
-pub struct CachedSnapshot {
-    /// JPEG bytes uploaded by the node.
-    pub jpeg: Bytes,
-    /// Monotonic revision assigned by the router.
-    pub revision: u64,
+/// Serves the browser control RPCs over an external protorpc router.
+pub async fn serve_browser_control<S>(routes: Arc<Routes>, service: Arc<S>, browser_id: u64)
+where
+    S: Service,
+{
+    routes
+        .start_service::<proto::server::BrowserControlServer<_>>(BrowserControlContext {
+            service,
+            browser_id,
+        })
+        .await;
 }
 
 /// Application service used by the gateway transport.
@@ -65,16 +70,19 @@ pub trait Service: Send + Sync + 'static {
     ) -> Result<String, GatewayFault>;
 
     /// Refreshes node liveness.
-    async fn heartbeat(&self, node: String) -> Result<(), GatewayFault>;
+    async fn send_heartbeat(&self, node: String) -> Result<(), GatewayFault>;
 
     /// Returns the latest cached preview for one node.
-    async fn get_snapshot(&self, node: &str) -> Option<CachedSnapshot>;
+    async fn get_snapshot(&self, node: &str) -> Option<Snapshot>;
 
     /// Stores one uploaded preview and returns its new revision.
-    async fn set_snapshot(&self, node: &str, jpeg: Bytes) -> Option<u64>;
+    async fn set_snapshot(&self, node: &str, jpeg: Vec<u8>) -> Option<u64>;
 
     /// Returns the current public node list.
-    async fn nodes(&self) -> Result<Vec<Node>, GatewayFault>;
+    async fn list_nodes(&self) -> Result<Vec<Node>, GatewayFault>;
+
+    /// Returns the current active-session list.
+    async fn list_sessions(&self) -> Result<Vec<SessionInfo>, GatewayFault>;
 
     /// Attaches the transport for a newly registered node.
     async fn attach_node(&self, node: String, transport: NodeTransport)
@@ -104,281 +112,6 @@ pub trait Service: Send + Sync + 'static {
 
     /// Runs heartbeat timeout maintenance.
     fn maintain(&self);
-}
-
-struct WebSocketConnections {
-    output: UnboundedSender<WebSocketIo>,
-    input: Option<UnboundedReceiver<WebSocketIo>>,
-}
-
-impl WebSocketConnections {
-    fn new() -> Self {
-        let (output, input) = unbounded_channel();
-
-        Self {
-            output,
-            input: Some(input),
-        }
-    }
-
-    fn handler(&self) -> MethodRouter {
-        let output = self.output.clone();
-
-        get(move |upgrade: WebSocketUpgrade| {
-            let output = output.clone();
-
-            async move {
-                upgrade.on_upgrade(move |socket| async move {
-                    let io = socket::accept(socket).await;
-                    let _ = output.send(io);
-                })
-            }
-        })
-    }
-
-    fn take(&mut self) -> UnboundedReceiver<WebSocketIo> {
-        self.input
-            .take()
-            .expect("gateway server may only be run once")
-    }
-}
-
-/// Gateway used by the application HTTP router.
-pub struct GatewayServer<S> {
-    router: axum::Router,
-    service: Arc<S>,
-    client: WebSocketConnections,
-    nodes: WebSocketConnections,
-}
-
-impl<S> GatewayServer<S>
-where
-    S: Service,
-{
-    /// Creates a gateway around one application service.
-    pub fn new(service: S) -> Self {
-        let service = Arc::new(service);
-
-        let client = WebSocketConnections::new();
-        let nodes = WebSocketConnections::new();
-
-        let router =
-            axum::Router::new()
-                .route("/client/stream", client.handler())
-                .route("/node/stream", nodes.handler())
-                .route(
-                    "/nodes/{node}/snapshot",
-                    get(
-                        |Path(node): Path<String>, State(service): State<Arc<S>>| async move {
-                            let Some(snapshot) = service.get_snapshot(&node).await else {
-                                return StatusCode::NOT_FOUND.into_response();
-                            };
-
-                            let mut response = snapshot.jpeg.into_response();
-
-                            response.headers_mut().insert(
-                                header::CONTENT_TYPE,
-                                HeaderValue::from_static("image/jpeg"),
-                            );
-
-                            response.headers_mut().insert(
-                                header::CACHE_CONTROL,
-                                HeaderValue::from_static("no-cache"),
-                            );
-
-                            if let Ok(revision) =
-                                HeaderValue::from_str(&snapshot.revision.to_string())
-                            {
-                                response
-                                    .headers_mut()
-                                    .insert("x-snapshot-revision", revision);
-                            }
-
-                            response
-                        },
-                    )
-                    .post(
-                        |Path(node): Path<String>,
-                         State(service): State<Arc<S>>,
-                         jpeg: Bytes| async move {
-                            if jpeg.is_empty() {
-                                return StatusCode::BAD_REQUEST.into_response();
-                            }
-
-                            if service.set_snapshot(&node, jpeg).await.is_some() {
-                                StatusCode::NO_CONTENT.into_response()
-                            } else {
-                                StatusCode::NOT_FOUND.into_response()
-                            }
-                        },
-                    )
-                    .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
-                    .with_state(service.clone()),
-                );
-
-        Self {
-            router,
-            service,
-            client,
-            nodes,
-        }
-    }
-
-    /// Returns the gateway HTTP/WebSocket router.
-    pub fn create_router(&self) -> axum::Router {
-        self.router.clone()
-    }
-
-    /// Runs the node and browser WebSocket connection managers.
-    pub async fn run(mut self) -> Result<()> {
-        let maintenance = {
-            let service = self.service.clone();
-
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
-
-                loop {
-                    interval.tick().await;
-                    service.maintain();
-                }
-            })
-        };
-
-        let connections = ConnectionManager {
-            service: self.service,
-            node_connections: self.nodes.take(),
-            client_connections: self.client.take(),
-            tasks: FuturesUnordered::new(),
-        };
-
-        connections.run().await;
-        maintenance.abort();
-
-        Ok(())
-    }
-}
-
-struct ConnectionManager<S> {
-    service: Arc<S>,
-    node_connections: UnboundedReceiver<WebSocketIo>,
-    client_connections: UnboundedReceiver<WebSocketIo>,
-    tasks: FuturesUnordered<Pin<Box<dyn Future<Output = ()>>>>,
-}
-
-impl<S> ConnectionManager<S>
-where
-    S: Service,
-{
-    async fn run(self) {
-        let Self {
-            service,
-            mut node_connections,
-            mut client_connections,
-            mut tasks,
-        } = self;
-
-        loop {
-            tokio::select! {
-                io = node_connections.recv() => {
-                    let Some(io) = io else {
-                        return;
-                    };
-
-                    let service = service.clone();
-                    tasks.push(Box::pin(async move {
-                        if let Err(error) = serve_node(io, service).await {
-                            tracing::debug!(%error, "node WebSocket connection stopped");
-                        }
-                    }));
-                }
-                io = client_connections.recv() => {
-                    let Some(io) = io else {
-                        return;
-                    };
-
-                    let service = service.clone();
-                    tasks.push(Box::pin(async move {
-                        if let Err(error) = serve_browser(io, service).await {
-                            tracing::debug!(%error, "browser connection stopped");
-                        }
-                    }));
-                }
-                _ = tasks.next(), if !tasks.is_empty() => {}
-            }
-        }
-    }
-}
-
-async fn serve_node<S>(io: WebSocketIo, service: Arc<S>) -> Result<()>
-where
-    S: Service,
-{
-    let mut connection = YamuxSession::new_server(io, Config::default());
-    let transport = NodeTransport {
-        transport: YamuxTransport::new(connection.control()),
-    };
-    let registered = Arc::new(std::sync::Mutex::new(None::<String>));
-    let Router { routes, mut task } =
-        Router::start::<proto::server::NodeControlServer<_>>(NodeControlContext {
-            service: service.clone(),
-            transport,
-            registered: registered.clone(),
-        })
-        .await;
-
-    loop {
-        tokio::select! {
-            _ = &mut task => break,
-            stream = connection.next() => {
-                let Some(stream) = stream else {
-                    break;
-                };
-
-                routes.add_stream(stream.context("yamux stream failed")?.into()).await;
-            }
-        }
-    }
-
-    let node = registered
-        .lock()
-        .expect("registered node lock poisoned")
-        .take();
-    if let Some(node) = node {
-        service.detach_node(&node).await;
-    }
-
-    Ok(())
-}
-
-async fn serve_browser<S>(io: WebSocketIo, service: Arc<S>) -> Result<()>
-where
-    S: Service,
-{
-    let mut connection = YamuxSession::new_server(io, Config::default());
-    let browser_id = NEXT_BROWSER_ID.fetch_add(1, Ordering::Relaxed);
-    let Router { routes, mut task } =
-        Router::start::<proto::server::BrowserControlServer<_>>(BrowserControlContext {
-            service: service.clone(),
-            browser_id,
-        })
-        .await;
-
-    loop {
-        tokio::select! {
-            _ = &mut task => break,
-            stream = connection.next() => {
-                let Some(stream) = stream else {
-                    break;
-                };
-
-                routes.add_stream(stream.context("yamux stream failed")?.into()).await;
-            }
-        }
-    }
-
-    service.detach_browser(browser_id).await;
-
-    Ok(())
 }
 
 struct NodeControlContext<S> {
@@ -422,16 +155,45 @@ where
         Ok(Response::new(proto::RegisterResponse { node_id: node }))
     }
 
-    async fn heartbeat(
+    async fn send_heartbeat(
         &self,
         request: Request<proto::NodeRequest>,
     ) -> Result<Response<proto::Empty>, RpcError> {
         self.service
-            .heartbeat(request.payload.node)
+            .send_heartbeat(request.payload.node)
             .await
             .map_err(fault)?;
 
         Ok(Response::new(proto::Empty {}))
+    }
+
+    async fn upload_snapshot(
+        &self,
+        request: Request<proto::SnapshotUpload>,
+    ) -> Result<Response<proto::SnapshotAck>, RpcError> {
+        let node = self
+            .registered
+            .lock()
+            .expect("registered node lock poisoned")
+            .clone()
+            .ok_or_else(|| RpcError::invalid_data("node is not registered"))?;
+        let jpeg = request.payload.jpeg;
+
+        if jpeg.is_empty() {
+            return Err(RpcError::invalid_data("snapshot image is empty"));
+        }
+
+        if jpeg.len() > MAX_SNAPSHOT_BYTES {
+            return Err(RpcError::invalid_data("snapshot image exceeds 1 MiB"));
+        }
+
+        let revision = self
+            .service
+            .set_snapshot(&node, jpeg)
+            .await
+            .ok_or_else(|| RpcError::invalid_data("node is not registered"))?;
+
+        Ok(Response::new(proto::SnapshotAck { revision }))
     }
 }
 
@@ -445,30 +207,52 @@ impl<S> proto::server::BrowserControlServerHandler for BrowserControlContext<S>
 where
     S: Service,
 {
-    async fn nodes(
+    async fn list_nodes(
         &self,
         _request: Request<proto::Empty>,
     ) -> Result<Response<proto::NodeList>, RpcError> {
-        let nodes = self.service.nodes().await.map_err(fault)?;
+        let nodes = self.service.list_nodes().await.map_err(fault)?;
 
         Ok(Response::new(proto::NodeList {
             nodes: nodes.into_iter().map(Into::into).collect(),
         }))
     }
 
-    type WatchNodesStream = protorpc::Stream<Result<proto::NodeEvent, RpcError>>;
-
-    async fn watch_nodes(
+    async fn list_sessions(
         &self,
         _request: Request<proto::Empty>,
-    ) -> Result<Response<Self::WatchNodesStream>, RpcError> {
+    ) -> Result<Response<proto::SessionList>, RpcError> {
+        let sessions = self.service.list_sessions().await.map_err(fault)?;
+
+        Ok(Response::new(proto::SessionList {
+            sessions: sessions.into_iter().map(Into::into).collect(),
+        }))
+    }
+
+    async fn get_snapshot(
+        &self,
+        request: Request<proto::NodeRequest>,
+    ) -> Result<Response<proto::SnapshotResponse>, RpcError> {
+        let snapshot = self.service.get_snapshot(&request.payload.node).await;
+
+        Ok(Response::new(proto::SnapshotResponse {
+            snapshot: snapshot.map(Into::into),
+        }))
+    }
+
+    type WatchEventsStream = protorpc::Stream<Result<proto::NodeEvent, RpcError>>;
+
+    async fn watch_events(
+        &self,
+        _request: Request<proto::Empty>,
+    ) -> Result<Response<Self::WatchEventsStream>, RpcError> {
         let (events_sender, mut events_receiver) = unbounded_channel();
         self.service
             .attach_browser(self.browser_id, events_sender)
             .await
             .map_err(fault)?;
 
-        let nodes = self.service.nodes().await.map_err(fault)?;
+        let nodes = self.service.list_nodes().await.map_err(fault)?;
         let (output_sender, output_receiver) = unbounded_channel();
         output_sender
             .send(Ok(proto::NodeEvent::from(NodeEvent::NodeList { nodes })))
@@ -522,7 +306,7 @@ where
         };
 
         let (session, transport) = self.service.open_session(params).await.map_err(fault)?;
-        let host = proto::client::HostSessionClient::with_transport(transport.transport);
+        let host = proto::client::HostSessionClient::with_transport(transport);
 
         let (input_sender, input_receiver) = unbounded_channel();
         input_sender
@@ -559,6 +343,7 @@ where
             Ok(response) => response.payload,
             Err(error) => {
                 input_task.abort();
+                self.service.session_finished(&session.id).await;
 
                 return Err(RpcError::internal(&error.to_string()));
             }

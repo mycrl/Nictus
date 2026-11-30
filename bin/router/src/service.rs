@@ -4,11 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::body::Bytes;
 use gateway::{
-    GatewayFault, Node, NodeEvent, NodeOfflineReason, RTCIceServer, Session, SessionParams,
-    VideoCapabilities,
-    server::{CachedSnapshot, NodeTransport},
+    GatewayFault, Node, NodeEvent, NodeOfflineReason, RTCIceServer, Session, SessionInfo,
+    SessionParams, Snapshot, VideoCapabilities, server::NodeTransport,
 };
 
 use parking_lot::RwLock;
@@ -19,7 +17,7 @@ struct NodeEntry {
     name: String,
     capabilities: VideoCapabilities,
     last_seen: Instant,
-    snapshot: Option<Bytes>,
+    snapshot: Option<Vec<u8>>,
     snapshot_revision: u64,
     transport: Option<NodeTransport>,
 }
@@ -32,7 +30,7 @@ struct BrowserEntry {
 struct Registry {
     nodes: HashMap<String, NodeEntry>,
     browsers: HashMap<u64, BrowserEntry>,
-    sessions: HashMap<String, String>,
+    sessions: HashMap<String, Session>,
 }
 
 /// In-memory gateway and streaming backend.
@@ -109,7 +107,7 @@ impl gateway::server::Service for Service {
         Ok(node_id)
     }
 
-    async fn heartbeat(&self, node: String) -> Result<(), GatewayFault> {
+    async fn send_heartbeat(&self, node: String) -> Result<(), GatewayFault> {
         let mut registry = self.registry.write();
         let entry = registry
             .nodes
@@ -122,9 +120,9 @@ impl gateway::server::Service for Service {
     }
 
     /// Returns the latest cached preview for one node.
-    async fn get_snapshot(&self, node: &str) -> Option<CachedSnapshot> {
+    async fn get_snapshot(&self, node: &str) -> Option<Snapshot> {
         self.registry.read().nodes.get(node).and_then(|node| {
-            node.snapshot.as_ref().map(|jpeg| CachedSnapshot {
+            node.snapshot.as_ref().map(|jpeg| Snapshot {
                 jpeg: jpeg.clone(),
                 revision: node.snapshot_revision,
             })
@@ -132,7 +130,7 @@ impl gateway::server::Service for Service {
     }
 
     /// Stores one uploaded preview and returns its new revision.
-    async fn set_snapshot(&self, node: &str, jpeg: Bytes) -> Option<u64> {
+    async fn set_snapshot(&self, node: &str, jpeg: Vec<u8>) -> Option<u64> {
         let revision = {
             let mut registry = self.registry.write();
             let entry = registry.nodes.get_mut(node)?;
@@ -150,7 +148,7 @@ impl gateway::server::Service for Service {
         Some(revision)
     }
 
-    async fn nodes(&self) -> Result<Vec<Node>, GatewayFault> {
+    async fn list_nodes(&self) -> Result<Vec<Node>, GatewayFault> {
         let registry = self.registry.read();
         let mut nodes = registry
             .nodes
@@ -162,6 +160,19 @@ impl gateway::server::Service for Service {
         nodes.sort_by(|left, right| left.name.cmp(&right.name));
 
         Ok(nodes)
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<SessionInfo>, GatewayFault> {
+        let registry = self.registry.read();
+        let mut sessions = registry
+            .sessions
+            .values()
+            .map(SessionInfo::from)
+            .collect::<Vec<_>>();
+
+        sessions.sort_by(|left, right| left.id.cmp(&right.id));
+
+        Ok(sessions)
     }
 
     async fn attach_node(
@@ -187,8 +198,15 @@ impl gateway::server::Service for Service {
     }
 
     async fn detach_node(&self, node: &str) {
-        let removed = self.registry.write().nodes.remove(node);
-        if removed.is_some() {
+        let node_removed = {
+            let mut registry = self.registry.write();
+            let node_removed = registry.nodes.remove(node).is_some();
+            registry.sessions.retain(|_, session| session.node != node);
+
+            node_removed
+        };
+
+        if node_removed {
             self.broadcast(NodeEvent::NodeOffline {
                 node: node.to_owned(),
                 reason: NodeOfflineReason::Disconnected,
@@ -242,6 +260,14 @@ impl gateway::server::Service for Service {
             .clone()
             .ok_or_else(|| GatewayFault::new("node transport is not attached"))?;
 
+        if registry
+            .sessions
+            .values()
+            .any(|session| session.node == params.node)
+        {
+            return Err(GatewayFault::new("node already has an active session"));
+        }
+
         if !node.capabilities.codecs.contains(&params.settings.codec) {
             return Err(GatewayFault::new("codec is not supported by this node"));
         }
@@ -269,7 +295,9 @@ impl gateway::server::Service for Service {
             ice_servers: self.ice_servers.to_vec(),
         };
 
-        registry.sessions.insert(session.id.clone(), params.node);
+        registry
+            .sessions
+            .insert(session.id.clone(), session.clone());
 
         Ok((session, transport))
     }
@@ -291,6 +319,10 @@ impl gateway::server::Service for Service {
             for id in &expired {
                 registry.nodes.remove(id);
             }
+
+            registry
+                .sessions
+                .retain(|_, session| !expired.contains(&session.node));
 
             expired
         };

@@ -7,17 +7,23 @@ use std::{
 
 use futures_util::StreamExt;
 use js_sys::{Object, Reflect, Uint8Array};
-use protorpc::{request::Request, result::RpcError};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use protorpc::{
+    request::Request,
+    result::{IoResult, RpcError},
+    transport::{IOStream, Transport},
+};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tokio_yamux::{Config, Session as YamuxSession};
+use tokio_yamux::{Config, Control, Session as YamuxSession};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::*};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{CustomEvent, CustomEventInit, Event, EventTarget};
 
-use crate::{
-    BrowserSessionMessage, SessionParams, SessionServerMessage, Signal, YamuxTransport, proto,
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
+
+use crate::{BrowserSessionMessage, SessionParams, SessionServerMessage, Signal, proto};
 
 /// Browser gateway client backed by yamux over a WebSocket byte bridge.
 #[wasm_bindgen]
@@ -27,24 +33,60 @@ pub struct Gateway {
     _listener: Closure<dyn FnMut(Event)>,
 }
 
+#[derive(Clone)]
+struct YamuxTransport {
+    control: Control,
+}
+
+impl YamuxTransport {
+    fn new(control: Control) -> Self {
+        Self { control }
+    }
+}
+
+#[protorpc::async_trait(?Send)]
+impl Transport for YamuxTransport {
+    async fn create_stream(&self, _id: u128) -> IoResult<IOStream> {
+        let stream = self
+            .control
+            .clone()
+            .open_stream()
+            .await
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+
+        Ok(stream.into())
+    }
+}
+
 #[wasm_bindgen]
 impl Gateway {
-    /// Connects the gateway transport and starts node discovery.
-    pub async fn connect(target: EventTarget) -> Result<Gateway, JsValue> {
-        let (input, input_receiver) = tokio::sync::mpsc::unbounded_channel();
+    /// Connects the gateway transport and starts browser event discovery.
+    ///
+    /// `target` must dispatch binary `message` events, listen for binary
+    /// `send` events, and dispatch `close` when the external transport ends.
+    pub async fn new(target: EventTarget) -> Result<Self, JsValue> {
+        let (input, input_receiver) = unbounded_channel();
 
         let listener = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+            if event.type_() == "close" {
+                let _ = input.send(TransportInput::Close);
+
+                return;
+            }
+
             let Some(event) = event.dyn_ref::<CustomEvent>() else {
                 return;
             };
+
             let Ok(bytes) = event.detail().dyn_into::<Uint8Array>() else {
                 return;
             };
 
-            let _ = input.send(bytes.to_vec());
+            let _ = input.send(TransportInput::Data(bytes.to_vec()));
         });
 
         target.add_event_listener_with_callback("message", listener.as_ref().unchecked_ref())?;
+        target.add_event_listener_with_callback("close", listener.as_ref().unchecked_ref())?;
 
         let connection = YamuxSession::new_client(
             EventIo {
@@ -52,6 +94,7 @@ impl Gateway {
                 input: input_receiver,
                 buffer: Vec::new(),
                 offset: 0,
+                closed: false,
             },
             Config::default(),
         );
@@ -64,7 +107,7 @@ impl Gateway {
 
         spawn_local(read_events(
             client
-                .watch_nodes(Request::new(proto::Empty {}))
+                .watch_events(Request::new(proto::Empty {}))
                 .await
                 .map_err(js_error)?
                 .payload,
@@ -84,21 +127,21 @@ impl Gateway {
     /// An `close` event closes the browser side of the session. The returned
     /// object contains `{ session, output }`; `output` emits `signal` and
     /// `close` events.
-    pub async fn on_session(
+    pub async fn open_session(
         &self,
         params: JsValue,
         input: EventTarget,
     ) -> Result<JsValue, JsValue> {
         let params: SessionParams = serde_wasm_bindgen::from_value(params).map_err(js_error)?;
 
-        let (outgoing, outgoing_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (outgoing, outgoing_receiver) = unbounded_channel();
         outgoing
             .send(Ok(proto::BrowserSessionMessage::from(
                 BrowserSessionMessage::Open(params),
             )))
             .map_err(|_| JsValue::from_str("session request channel closed"))?;
 
-        let (input_sender, mut input_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (input_sender, mut input_receiver) = unbounded_channel();
         spawn_local(async move {
             while let Some(message) = input_receiver.recv().await {
                 let message = match message {
@@ -173,6 +216,58 @@ impl Gateway {
 
         Ok(result.into())
     }
+
+    /// Returns the latest cached JPEG preview for one node.
+    pub async fn get_snapshot(&self, node: String) -> Result<Option<Uint8Array>, JsValue> {
+        let Some(snapshot) = self
+            .client
+            .get_snapshot(Request::new(proto::NodeRequest { node }))
+            .await
+            .map_err(js_error)?
+            .into_inner()
+            .snapshot
+        else {
+            return Ok(None);
+        };
+
+        let snapshot = crate::Snapshot::try_from(snapshot).map_err(js_error)?;
+
+        Ok(Some(Uint8Array::from(snapshot.jpeg.as_slice())))
+    }
+
+    /// Returns all currently connected nodes.
+    pub async fn list_nodes(&self) -> Result<JsValue, JsValue> {
+        let nodes = self
+            .client
+            .list_nodes(Request::new(proto::Empty {}))
+            .await
+            .map_err(js_error)?
+            .into_inner()
+            .nodes
+            .into_iter()
+            .map(crate::Node::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(js_error)?;
+
+        serde_wasm_bindgen::to_value(&nodes).map_err(js_error)
+    }
+
+    /// Returns all active sessions without subscribing to session events.
+    pub async fn list_sessions(&self) -> Result<JsValue, JsValue> {
+        let sessions = self
+            .client
+            .list_sessions(Request::new(proto::Empty {}))
+            .await
+            .map_err(js_error)?
+            .into_inner()
+            .sessions
+            .into_iter()
+            .map(crate::SessionInfo::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(js_error)?;
+
+        serde_wasm_bindgen::to_value(&sessions).map_err(js_error)
+    }
 }
 
 impl Drop for Gateway {
@@ -181,6 +276,9 @@ impl Drop for Gateway {
             "message",
             self._listener.as_ref().unchecked_ref(),
         );
+        let _ = self
+            .target
+            .remove_event_listener_with_callback("close", self._listener.as_ref().unchecked_ref());
     }
 }
 
@@ -227,7 +325,7 @@ async fn run_session(
     output: EventTarget,
     input_target: EventTarget,
     listener: Closure<dyn FnMut(Event)>,
-    input_close: tokio::sync::mpsc::UnboundedSender<SessionInput>,
+    input_close: UnboundedSender<SessionInput>,
 ) {
     while let Some(message) = source.next().await {
         let Ok(message) = message else {
@@ -254,6 +352,7 @@ async fn run_session(
 
     let _ = input_target
         .remove_event_listener_with_callback("signal", listener.as_ref().unchecked_ref());
+
     let _ = input_target
         .remove_event_listener_with_callback("close", listener.as_ref().unchecked_ref());
 
@@ -268,9 +367,15 @@ fn js_error(error: impl std::fmt::Debug) -> JsValue {
 
 struct EventIo {
     target: EventTarget,
-    input: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    input: UnboundedReceiver<TransportInput>,
     buffer: Vec<u8>,
     offset: usize,
+    closed: bool,
+}
+
+enum TransportInput {
+    Data(Vec<u8>),
+    Close,
 }
 
 impl AsyncRead for EventIo {
@@ -279,6 +384,10 @@ impl AsyncRead for EventIo {
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if self.closed {
+            return Poll::Ready(Ok(()));
+        }
+
         if self.offset < self.buffer.len() {
             let count = (self.buffer.len() - self.offset).min(buffer.remaining());
             buffer.put_slice(&self.buffer[self.offset..self.offset + count]);
@@ -288,13 +397,17 @@ impl AsyncRead for EventIo {
         }
 
         match self.input.poll_recv(context) {
-            Poll::Ready(Some(bytes)) => {
+            Poll::Ready(Some(TransportInput::Data(bytes))) => {
                 self.buffer = bytes;
                 self.offset = 0;
 
                 self.poll_read(context, buffer)
             }
-            Poll::Ready(None) => Poll::Ready(Ok(())),
+            Poll::Ready(Some(TransportInput::Close)) | Poll::Ready(None) => {
+                self.closed = true;
+
+                Poll::Ready(Ok(()))
+            }
             Poll::Pending => Poll::Pending,
         }
     }

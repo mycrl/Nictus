@@ -1,0 +1,15 @@
+[package]
+name = "nictus"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tracing = { workspace = true }
+codec = { workspace = true }
+capture = { workspace = true }
+input = { workspace = true }
+streaming = { workspace = true }
+gateway = { workspace = true }
+interop = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }

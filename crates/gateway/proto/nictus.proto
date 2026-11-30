@@ -44,6 +44,16 @@ message Session {
     repeated IceServer ice_servers = 4;
 }
 
+message SessionInfo {
+    string id = 1;
+    string node = 2;
+    VideoSettings settings = 3;
+}
+
+message SessionList {
+    repeated SessionInfo sessions = 1;
+}
+
 message SessionParams {
     string node = 1;
     VideoSettings settings = 2;
@@ -76,6 +86,23 @@ message NodeOffline {
 message SnapshotUpdated {
     string node = 1;
     uint64 revision = 2;
+}
+
+message Snapshot {
+    bytes jpeg = 1;
+    uint64 revision = 2;
+}
+
+message SnapshotUpload {
+    bytes jpeg = 1;
+}
+
+message SnapshotAck {
+    uint64 revision = 1;
+}
+
+message SnapshotResponse {
+    Snapshot snapshot = 1;
 }
 
 message NodeEvent {
@@ -130,12 +157,15 @@ message SessionServerMessage {
 
 service NodeControl {
     rpc Register(RegisterRequest) returns (RegisterResponse);
-    rpc Heartbeat(NodeRequest) returns (Empty);
+    rpc SendHeartbeat(NodeRequest) returns (Empty);
+    rpc UploadSnapshot(SnapshotUpload) returns (SnapshotAck);
 }
 
 service BrowserControl {
-    rpc Nodes(Empty) returns (NodeList);
-    rpc WatchNodes(Empty) returns (stream NodeEvent);
+    rpc ListNodes(Empty) returns (NodeList);
+    rpc ListSessions(Empty) returns (SessionList);
+    rpc WatchEvents(Empty) returns (stream NodeEvent);
+    rpc GetSnapshot(NodeRequest) returns (SnapshotResponse);
     rpc OpenSession(stream BrowserSessionMessage) returns (stream SessionServerMessage);
 }
 

@@ -27,8 +27,10 @@ Nictus is a low-latency Windows desktop capture and WebRTC streaming system.
   preview snapshots.
 - `bin/router`: Central HTTP and static browser server. One HTTP server exposes
   the browser WebSocket, node WebSocket, snapshot routes, and renderer files.
-- `crates/gateway`: protorpc services, yamux transport, node discovery, browser
-  events, session forwarding, and snapshot routes. It builds for native and wasm.
+- `crates/gateway`: transport-neutral protorpc services, clients, node discovery,
+  browser events, session forwarding, and snapshot RPCs. It builds for native
+  and wasm. Physical WebSocket and yamux ownership belongs to `bin/router` and
+  `bin/node`.
 - `crates/hal`: Windows hardware interop. It owns encoder adapter/device
   selection, shared texture import, keyed-mutex leases, and imported texture
   caches.
@@ -38,11 +40,25 @@ Nictus is a low-latency Windows desktop capture and WebRTC streaming system.
 - `crates/codec`: Shared media frames and the low-latency FFmpeg video encoder.
   It carries HAL texture types but must not perform direct D3D11 COM operations.
   Do not move FFmpeg back into `streaming`.
+- `crates/interop`: Stateless extension traits for converting gateway signaling
+  types into streaming/WebRTC types and back. Only the SDK depends on it;
+  gateway and streaming must never depend on interop.
 - `crates/streaming`: librtc C ABI wrappers, tracks, connections, WebRTC codec
   adapters, and the Rust/C++ bridge.
 - `crates/input`: Browser-to-host mouse and keyboard injection.
-- `renderer`: React browser client. It uses real gateway data and must not
-  reintroduce mock node or media data.
+- `packages/streaming`: browser SDK. Its unified facade owns WebRTC sessions,
+  media streams, optional DOM input, and statistics. Gateway RPC stays a
+  separate primitive owned by the application. `@nictus/streaming/session`
+  remains the DOM-free WebRTC primitive.
+- `renderer`: React browser application. It implements the SDK transport,
+  binds media to DOM elements, provides UI, and must not reintroduce mock node
+  or media data.
+
+The browser SDK exposes `StreamingService` as its unified streaming entry point.
+It creates tracked `StreamingConnection` objects but does not own a Gateway.
+`Gateway`, `StreamingSession`, and `@nictus/streaming/input` remain available as
+lower-level extension points. The root package must not implement a concrete
+WebSocket transport.
 
 The primary video path is:
 
@@ -111,7 +127,9 @@ Important build details:
 
 ## Gateway And Service Boundaries
 
-- The gateway uses protorpc, with one yamux stream per RPC.
+- The gateway talks only through `protorpc::Transport` and
+  `protorpc::IOStream`. The router and node own WebSocket/yamux connection
+  lifecycle and attach yamux streams to protorpc `Routes`.
 - Browsers and nodes connect to the same router over WebSocket. Do not add a
   second TCP or WebSocket server.
 - Generated protobuf types are private to `crates/gateway`. Public APIs use

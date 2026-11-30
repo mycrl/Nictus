@@ -1,4 +1,6 @@
 mod service;
+mod socket;
+mod transport;
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
@@ -6,12 +8,13 @@ use anyhow::Result;
 use axum::{Router, routing::get_service};
 
 use clap::Parser;
-use gateway::{RTCIceServer, server::GatewayServer};
+use gateway::RTCIceServer;
 use tokio::net::TcpListener;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing_subscriber::EnvFilter;
 
 use crate::service::Service;
+use crate::transport::GatewayServer;
 
 #[derive(Debug, Parser)]
 #[command(

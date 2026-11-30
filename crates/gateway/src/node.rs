@@ -2,14 +2,13 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use futures_util::StreamExt;
-use protorpc::{request::Request, response::Response, result::RpcError};
+use protorpc::{
+    request::Request, response::Response, result::RpcError, routers::Routes, transport::Transport,
+};
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_yamux::{Config, Session as YamuxSession};
 
 use crate::{
-    HostSessionMessage, Router, SessionHandler, SignalInput, VideoCapabilities, YamuxTransport,
-    proto,
-    socket::{self, WebSocketIo},
+    HostSessionMessage, NodeTransport, SessionHandler, SignalInput, VideoCapabilities, proto,
 };
 
 /// Connected native node.
@@ -19,55 +18,35 @@ pub struct NodeClient {
 }
 
 struct NodeInner {
-    control: proto::client::NodeControlClient<YamuxTransport>,
+    control: proto::client::NodeControlClient<NodeTransport>,
     node_id: String,
-    driver: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for NodeInner {
-    fn drop(&mut self) {
-        self.driver.abort();
-    }
 }
 
 impl NodeClient {
-    /// Connects, registers, and starts accepting server-opened sessions.
-    pub async fn connect<H>(
-        address: &str,
+    /// Registers over an externally managed protorpc transport.
+    pub async fn register<T>(
+        transport: T,
         name: String,
         capabilities: VideoCapabilities,
-        handler: H,
     ) -> Result<Self>
     where
-        H: SessionHandler,
+        T: Transport + 'static,
     {
-        let io = socket::connect(address).await?;
-        let connection = YamuxSession::new_client(io, Config::default());
-        let control = connection.control();
-        let control_transport = YamuxTransport::new(control.clone());
-        let driver = tokio::spawn(drive_connection(connection, Arc::new(handler)));
-
-        let client = proto::client::NodeControlClient::with_transport(control_transport);
-        let response = match client
+        let client =
+            proto::client::NodeControlClient::with_transport(NodeTransport::new(transport));
+        let response = client
             .register(Request::new(proto::RegisterRequest {
                 name,
                 capabilities: Some(capabilities.into()),
             }))
             .await
-        {
-            Ok(response) => response.into_inner(),
-            Err(error) => {
-                driver.abort();
-
-                return Err(anyhow!("{error:?}"));
-            }
-        };
+            .map_err(|error| anyhow!("{error:?}"))?
+            .into_inner();
 
         Ok(Self {
             inner: Arc::new(NodeInner {
                 control: client,
                 node_id: response.node_id,
-                driver,
             }),
         })
     }
@@ -78,10 +57,10 @@ impl NodeClient {
     }
 
     /// Sends one heartbeat.
-    pub async fn heartbeat(&self) -> Result<()> {
+    pub async fn send_heartbeat(&self) -> Result<()> {
         self.inner
             .control
-            .heartbeat(Request::new(proto::NodeRequest {
+            .send_heartbeat(Request::new(proto::NodeRequest {
                 node: self.inner.node_id.clone(),
             }))
             .await
@@ -89,39 +68,33 @@ impl NodeClient {
 
         Ok(())
     }
+
+    /// Uploads one browser preview and returns the gateway revision.
+    pub async fn upload_snapshot(&self, jpeg: Vec<u8>) -> Result<u64> {
+        let response = self
+            .inner
+            .control
+            .upload_snapshot(Request::new(proto::SnapshotUpload { jpeg }))
+            .await
+            .map_err(|error| anyhow!("{error:?}"))?
+            .into_inner();
+
+        Ok(response.revision)
+    }
 }
 
-async fn drive_connection<H>(mut connection: YamuxSession<WebSocketIo>, handler: Arc<H>)
-where
-    H: SessionHandler,
-{
-    let Router { routes, mut task } =
-        Router::start::<proto::server::HostSessionServer<_>>(HostSessionService { handler }).await;
-
-    loop {
-        tokio::select! {
-            _ = &mut task => break,
-            stream = connection.next() => {
-                let Some(stream) = stream else {
-                    break;
-                };
-
-                let Ok(stream) = stream else {
-                    break;
-                };
-
-                routes.add_stream(stream.into()).await;
-            }
-        }
-    }
+/// Serves server-opened WebRTC sessions over an external protorpc router.
+pub async fn serve_host_sessions(routes: Arc<Routes>, handler: Arc<dyn SessionHandler>) {
+    routes
+        .start_service::<proto::server::HostSessionServer<_>>(HostSessionService { handler })
+        .await;
 }
 
 struct HostSessionService {
     handler: Arc<dyn SessionHandler>,
 }
 
-#[cfg_attr(target_family = "wasm", protorpc::async_trait(?Send))]
-#[cfg_attr(not(target_family = "wasm"), protorpc::async_trait)]
+#[protorpc::async_trait]
 impl proto::server::HostSessionServerHandler for HostSessionService {
     type OpenStream = protorpc::Stream<Result<proto::SessionServerMessage, RpcError>>;
 

@@ -16,7 +16,6 @@ frame-rates = [30, 60]
 [snapshot]
 enabled = true
 interval = 60
-quality = 80
 
 [audio]
 enabled = true

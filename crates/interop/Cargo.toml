@@ -1,0 +1,10 @@
+[package]
+name = "nictus-interop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Conversions between Nictus gateway and streaming types"
+
+[dependencies]
+gateway = { workspace = true }
+streaming = { workspace = true }

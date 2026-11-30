@@ -9,6 +9,9 @@ const I32_MAX = 0x7fffffff;
 
 type KeyState = "down" | "up";
 
+/** Browser input mode used by the application UI. */
+export type MouseMode = "absolute" | "relative";
+
 interface ScanCodeValue {
     code: number;
     extended: boolean;
@@ -34,7 +37,7 @@ export type InputMessage = { keyboard: KeyboardInputEvent } | { mouse: MouseInpu
 
 export type InputMessageSink = (message: Uint8Array) => void;
 
-export interface InputServiceOptions {
+export interface InputControllerOptions {
     element: HTMLElement;
     send: InputMessageSink;
     preventDefault?: boolean;
@@ -185,7 +188,7 @@ const SCAN_CODES: Readonly<Record<string, ScanCodeValue>> = {
  * Captures browser input and emits MessagePack that deserializes directly into
  * `input::InputMessage`.
  */
-export class InputService {
+export class InputController {
     private readonly element: HTMLElement;
     private readonly send: InputMessageSink;
     private readonly preventDefault: boolean;
@@ -204,7 +207,7 @@ export class InputService {
         send,
         preventDefault = true,
         pointerLockOnClick = true,
-    }: InputServiceOptions) {
+    }: InputControllerOptions) {
         this.element = element;
         this.send = send;
         this.preventDefault = preventDefault;

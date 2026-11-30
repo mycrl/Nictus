@@ -3,28 +3,28 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use capture::{MonitorInfo, list_monitors, snapshot as capture_snapshot};
-use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
-use reqwest::{Client, Url, header::CONTENT_TYPE};
+use gateway::node::NodeClient;
+use image::{
+    ExtendedColorType, RgbImage,
+    codecs::jpeg::JpegEncoder,
+    imageops::{self, FilterType},
+};
 use tokio::task::spawn_blocking;
 
 use crate::config::Config;
+
+const PREVIEW_MAX_WIDTH: u32 = 480;
+const PREVIEW_MAX_HEIGHT: u32 = 300;
+const PREVIEW_JPEG_QUALITY: u8 = 80;
 
 pub struct Monitor;
 
 impl Monitor {
     /// Periodically captures and uploads one browser preview.
-    pub async fn run(node_id: String, config: Arc<Config>) {
+    pub async fn run(client: NodeClient, config: Arc<Config>) {
         let interval = Duration::from_secs(config.snapshot.interval.max(1));
-        let uploader = match SnapshotUploader::new(&config.server.address, &node_id) {
-            Ok(uploader) => uploader,
-            Err(error) => {
-                tracing::error!(%error, "snapshot uploader initialization failed");
-
-                return;
-            }
-        };
 
         loop {
             let capture_started = Instant::now();
@@ -34,7 +34,7 @@ impl Monitor {
                     let bytes = jpeg.len();
                     let upload_started = Instant::now();
 
-                    if let Err(error) = uploader.upload(jpeg).await {
+                    if let Err(error) = client.upload_snapshot(jpeg).await {
                         tracing::warn!(
                             %error,
                             capture_ms,
@@ -91,20 +91,29 @@ impl Monitor {
 
             let image = capture_snapshot(monitor.id)
                 .with_context(|| format!("failed to snapshot {}", monitor.name))?;
+            let pixels = image
+                .pixels_bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
+                .collect::<Vec<u8>>();
+            let image = RgbImage::from_raw(image.width, image.height, pixels)
+                .context("failed to create snapshot RGB image")?;
+            let (width, height) = preview_dimensions(image.width(), image.height());
+            let preview = if width != image.width() || height != image.height() {
+                imageops::resize(&image, width, height, FilterType::Triangle)
+            } else {
+                image
+            };
 
             let mut jpeg = Vec::new();
 
-            JpegEncoder::new_with_quality(&mut jpeg, config.snapshot.quality)
+            JpegEncoder::new_with_quality(&mut jpeg, PREVIEW_JPEG_QUALITY)
                 .encode(
-                    &image
-                        .pixels_bgra
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .flat_map(|pixel| [pixel[2], pixel[1], pixel[0]])
-                        .collect::<Vec<u8>>(),
-                    image.width,
-                    image.height,
+                    preview.as_raw(),
+                    preview.width(),
+                    preview.height(),
                     ExtendedColorType::Rgb8,
                 )
                 .context("failed to encode snapshot as JPEG")?;
@@ -115,37 +124,13 @@ impl Monitor {
     }
 }
 
-struct SnapshotUploader {
-    client: Client,
-    url: Url,
-}
+fn preview_dimensions(width: u32, height: u32) -> (u32, u32) {
+    let scale = (f64::from(PREVIEW_MAX_WIDTH) / f64::from(width))
+        .min(f64::from(PREVIEW_MAX_HEIGHT) / f64::from(height))
+        .min(1.0);
 
-impl SnapshotUploader {
-    fn new(router_address: &str, node_id: &str) -> Result<Self> {
-        let base = router_address.trim_end_matches('/');
-        let url = Url::parse(&format!("{base}/api/nodes/{node_id}/snapshot"))
-            .context("invalid server.address")?;
-
-        Ok(Self {
-            client: Client::new(),
-            url,
-        })
-    }
-
-    async fn upload(&self, jpeg: Vec<u8>) -> Result<()> {
-        let response = self
-            .client
-            .post(self.url.clone())
-            .header(CONTENT_TYPE, "image/jpeg")
-            .body(jpeg)
-            .send()
-            .await
-            .context("snapshot HTTP request failed")?;
-
-        if !response.status().is_success() {
-            bail!("snapshot upload returned HTTP {}", response.status());
-        }
-
-        Ok(())
-    }
+    (
+        ((f64::from(width) * scale).round() as u32).max(1),
+        ((f64::from(height) * scale).round() as u32).max(1),
+    )
 }

@@ -1,7 +1,6 @@
 import { useTranslation } from "react-i18next";
 
-import type { Session } from "@nictus/gateway";
-import type { StreamStats } from "../services/streaming";
+import type { Session, StreamStats } from "@nictus/streaming";
 
 export type StatsMode = "off" | "compact" | "full";
 

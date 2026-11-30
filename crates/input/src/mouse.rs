@@ -48,7 +48,7 @@ pub enum ButtonState {
     Up,
 }
 
-/// One mouse event accepted by [`crate::Input::send_mouse`].
+/// One mouse event accepted by [`crate::Input::send`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MouseEvent {

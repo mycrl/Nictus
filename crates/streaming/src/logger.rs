@@ -13,7 +13,7 @@ unsafe extern "C" fn logging_callback(
     _ctx: *mut c_void,
 ) {
     if message.is_null() {
-        tracing::error!(target: "rtc", "logging callback received a null message");
+        tracing::error!(target: "streaming", "logging callback received a null message");
 
         return;
     }
@@ -40,16 +40,16 @@ unsafe extern "C" fn logging_callback(
 
     match severity {
         LoggingSeverity::LoggingSeverityVerbose => {
-            tracing::debug!(target: "rtc", webrtc_file = file, webrtc_line = line, "{message}");
+            tracing::debug!(target: "streaming", webrtc_file = file, webrtc_line = line, "{message}");
         }
         LoggingSeverity::LoggingSeverityInfo => {
-            tracing::info!(target: "rtc", webrtc_file = file, webrtc_line = line, "{message}");
+            tracing::info!(target: "streaming", webrtc_file = file, webrtc_line = line, "{message}");
         }
         LoggingSeverity::LoggingSeverityWarning => {
-            tracing::warn!(target: "rtc", webrtc_file = file, webrtc_line = line, "{message}");
+            tracing::warn!(target: "streaming", webrtc_file = file, webrtc_line = line, "{message}");
         }
         LoggingSeverity::LoggingSeverityError => {
-            tracing::error!(target: "rtc", webrtc_file = file, webrtc_line = line, "{message}");
+            tracing::error!(target: "streaming", webrtc_file = file, webrtc_line = line, "{message}");
         }
         LoggingSeverity::LoggingSeverityNone => {}
     }

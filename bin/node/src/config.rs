@@ -1,9 +1,9 @@
 use std::{fs, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail};
-use reqwest::Url;
 use serde::Deserialize;
 use streaming::VideoResolution;
+use url::Url;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -90,9 +90,6 @@ pub struct Snapshot {
     /// Delay between screenshot uploads.
     #[serde(default = "Snapshot::default_interval")]
     pub interval: u64,
-    /// JPEG quality from 1 through 100.
-    #[serde(default = "Snapshot::default_quality")]
-    pub quality: u8,
 }
 
 impl Snapshot {
@@ -103,10 +100,6 @@ impl Snapshot {
     fn default_interval() -> u64 {
         60
     }
-
-    fn default_quality() -> u8 {
-        80
-    }
 }
 
 impl Default for Snapshot {
@@ -114,7 +107,6 @@ impl Default for Snapshot {
         Self {
             enabled: Self::default_enable(),
             interval: Self::default_interval(),
-            quality: Self::default_quality(),
         }
     }
 }
@@ -209,10 +201,6 @@ impl Config {
 
             if config.snapshot.enabled && config.snapshot.interval == 0 {
                 bail!("snapshot.interval must be greater than zero");
-            }
-
-            if !(1..=100).contains(&config.snapshot.quality) {
-                bail!("snapshot.quality must be between 1 and 100");
             }
 
             if config.capture.resolutions.is_empty() {

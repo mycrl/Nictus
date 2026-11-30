@@ -12,7 +12,7 @@
 //! pass it to the single [`Input::send`] method.
 //!
 //! ```no_run
-//! use input::{Input, InputMessage, Key, KeyState, VirtualKey};
+//! use nictus_input::{Input, InputMessage, Key, KeyState, VirtualKey};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let input = Input;
@@ -43,7 +43,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
 /// The wire format is named-field MessagePack and contains exactly one signal.
 ///
 /// ```
-/// use input::{InputMessage, Key, KeyState, MouseEvent, ScanCode};
+/// use nictus_input::{InputMessage, Key, KeyState, MouseEvent, ScanCode};
 ///
 /// let keyboard =
 ///     InputMessage::Keyboard(Key::Scan(ScanCode::new(0x11, false)).event(KeyState::Down));

@@ -1,0 +1,690 @@
+//! One capture-backed Nictus media session.
+//!
+//! The SDK owns display/audio capture, WebRTC tracks, the input data channel,
+//! and the signaling state machine. Applications provide a [`MediaSessionSignaling`]
+//! implementation and exchange the descriptions and candidates produced by
+//! [`MediaSession`].
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, TrySendError, sync_channel},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use capture::{
+    AudioCapture, AudioCaptureOptions, AudioFrame as CapturedAudioFrame, AudioSink, Capture,
+    CaptureOptions, CaptureOutput, CapturedFrame, CapturedPixelFormat, FrameSink, MonitorInfo,
+    ScalingMode, VideoOutput,
+};
+
+use codec::{AudioFrame, VideoFrame, VideoFrameType};
+use gateway::{RTCSessionDescription as GatewayDescription, Session, Signal};
+use input::{Input, InputMessage};
+use interop::{IntoGateway, IntoStreaming};
+use parking_lot::Mutex;
+use streaming::{
+    channel::{RTCDataChannel, Sink, SinkListener},
+    codec::VideoCodecConfig,
+    connection::{RTCConfigurationBuilder, RTCPeerConnection},
+    cxx::PeerConnectionState,
+    description::RTCIceCandidate,
+    observer::RTCPeerConnectionObserver,
+    track::{
+        AudioTrack, MediaStreamError as TrackError, MediaStreamTrack, VideoSenderParameters,
+        VideoTrack,
+    },
+};
+
+const INPUT_CHANNEL: &str = "input";
+const INPUT_QUEUE: usize = 256;
+const MIN_VIDEO_BITRATE_BPS: u32 = 500_000;
+
+/// Failure from capture setup, WebRTC signaling, or SDK lifecycle operations.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum MediaSessionError {
+    /// The selected display could not be used for capture.
+    #[error("capture failed: {0}")]
+    Capture(#[from] capture::CaptureError),
+
+    /// System-audio capture could not be created or started.
+    #[error("system-audio capture failed: {0}")]
+    AudioCapture(#[from] capture::AudioCaptureError),
+
+    /// WebRTC could not create or configure the peer connection.
+    #[error("peer connection failed: {0}")]
+    Rtc(#[from] streaming::connection::RTCError),
+
+    /// A video or audio track could not be created.
+    #[error("media track failed: {0}")]
+    Track(#[from] TrackError),
+
+    /// WebRTC could not create an offer or answer.
+    #[error("description creation failed: {0}")]
+    CreateDescription(#[from] streaming::description::CreateDescriptionError),
+
+    /// WebRTC could not apply a local or remote description.
+    #[error("description application failed: {0}")]
+    SetDescription(#[from] streaming::description::SetDescriptionError),
+
+    /// WebRTC rejected a remote ICE candidate.
+    #[error("ICE candidate failed: {0}")]
+    IceCandidate(#[from] streaming::description::AddIceCandidateError),
+
+    /// The input worker thread could not be started.
+    #[error("input worker failed: {0}")]
+    InputWorker(#[from] std::io::Error),
+
+    /// No display was provided for capture.
+    #[error("no display was provided")]
+    NoDisplay,
+
+    /// The output resolution contains a zero dimension.
+    #[error("video resolution must be greater than zero")]
+    InvalidResolution,
+
+    /// Capture and NV12 encoding require even dimensions.
+    #[error("video resolution must use even dimensions")]
+    OddResolution,
+
+    /// The output frame rate is zero.
+    #[error("video FPS must be greater than zero")]
+    InvalidFps,
+
+    /// The output bitrate is zero.
+    #[error("video bitrate must be greater than zero")]
+    InvalidBitrate,
+
+    /// A remote description has already been applied.
+    #[error("a remote description is already active")]
+    RemoteDescriptionAlreadySet,
+
+    /// The remote SDP is empty.
+    #[error("received an empty SDP")]
+    EmptySdp,
+
+    /// The SDK has not been initialized by the embedding application.
+    #[error("Nictus SDK is not initialized; call nictus::initialize() first")]
+    NotInitialized,
+}
+
+/// Result type used by the SDK.
+pub type Result<T> = std::result::Result<T, MediaSessionError>;
+
+/// Full configuration for one media session.
+pub struct MediaSessionConfig {
+    /// Display selected for capture.
+    pub monitor: MonitorInfo,
+    /// Optional system-audio loopback configuration.
+    pub audio: Option<AudioCaptureOptions>,
+    /// Whether Windows Graphics Capture includes the cursor.
+    pub cursor: bool,
+    /// Whether Windows Graphics Capture draws its border.
+    pub draw_border: bool,
+    /// Whether to accept browser input on the `input` data channel.
+    pub input_enabled: bool,
+}
+
+impl MediaSessionConfig {
+    /// Creates a configuration with default capture and input options.
+    pub fn new(monitor: MonitorInfo) -> Self {
+        Self {
+            monitor,
+            audio: None,
+            cursor: true,
+            draw_border: false,
+            input_enabled: false,
+        }
+    }
+
+    fn validate(&self, session: &Session) -> Result<()> {
+        if session.settings.resolution.width == 0 || session.settings.resolution.height == 0 {
+            return Err(MediaSessionError::InvalidResolution);
+        }
+
+        if !session.settings.resolution.width.is_multiple_of(2)
+            || !session.settings.resolution.height.is_multiple_of(2)
+        {
+            return Err(MediaSessionError::OddResolution);
+        }
+
+        if session.settings.fps == 0 {
+            return Err(MediaSessionError::InvalidFps);
+        }
+
+        if session.settings.bitrate_kbps == 0 {
+            return Err(MediaSessionError::InvalidBitrate);
+        }
+
+        Ok(())
+    }
+}
+
+/// SDK lifecycle state independent of WebRTC-specific types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaSessionState {
+    /// The peer connection has been created.
+    New,
+    /// ICE or DTLS negotiation is in progress.
+    Connecting,
+    /// Media and data can flow.
+    Connected,
+    /// Connectivity was temporarily lost.
+    Disconnected,
+    /// The connection failed and cannot recover by itself.
+    Failed,
+    /// The peer connection closed.
+    Closed,
+}
+
+impl From<PeerConnectionState> for MediaSessionState {
+    fn from(state: PeerConnectionState) -> Self {
+        match state {
+            PeerConnectionState::PeerConnectionStateNew => Self::New,
+            PeerConnectionState::PeerConnectionStateConnecting => Self::Connecting,
+            PeerConnectionState::PeerConnectionStateConnected => Self::Connected,
+            PeerConnectionState::PeerConnectionStateDisconnected => Self::Disconnected,
+            PeerConnectionState::PeerConnectionStateFailed => Self::Failed,
+            PeerConnectionState::PeerConnectionStateClose => Self::Closed,
+        }
+    }
+}
+
+/// Callbacks emitted by the SDK.
+pub trait MediaSessionSignaling: Send + Sync + 'static {
+    /// Receives a gateway signal generated by the SDK.
+    ///
+    /// Deliver this signal to the gateway session output associated with the
+    /// remote browser. For example, when the SDK answers a browser offer, the
+    /// callback receives [`Signal::Answer`]; when the SDK creates a local ICE
+    /// candidate, it receives [`Signal::IceCandidate`]. Callers must not block
+    /// this callback.
+    ///
+    /// This is the output direction. Signals received from the gateway session
+    /// input go to [`MediaSession::on_signal`], not back to this callback.
+    fn on_signal(&self, signal: Signal);
+
+    /// Receives media-stream state changes.
+    #[allow(unused_variables)]
+    fn on_state_change(&self, state: MediaSessionState) {}
+
+    /// Receives asynchronous capture or connection failures.
+    #[allow(unused_variables)]
+    fn on_error(&self, message: &str) {}
+}
+
+/// Signaling implementation that ignores all callbacks.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopMediaSessionSignaling;
+
+impl MediaSessionSignaling for NoopMediaSessionSignaling {
+    fn on_signal(&self, _signal: Signal) {}
+}
+
+/// One active capture and WebRTC media session.
+///
+/// Fields are intentionally ordered so capture resources are dropped before
+/// the peer connection. [`Drop`] stops the input worker before automatic field
+/// destruction.
+pub struct MediaSession {
+    session: Session,
+    signaling: Arc<dyn MediaSessionSignaling>,
+    _screen_capture: Capture,
+    _audio_capture: Option<AudioCapture>,
+    input: Option<Arc<Mutex<MediaSessionInputChannels>>>,
+    peer: RTCPeerConnection,
+    remote_description: bool,
+    pending_candidates: Vec<RTCIceCandidate>,
+}
+
+impl MediaSession {
+    /// Returns the gateway session associated with this stream.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    /// Starts negotiation when this SDK instance is the offerer.
+    ///
+    /// The generated gateway offer is delivered through
+    /// [`MediaSessionSignaling::on_signal`]. Send it to the gateway session output
+    /// for the remote browser.
+    pub async fn start(&mut self) -> Result<()> {
+        let offer = self.peer.create_offer().await?;
+        self.peer.set_local_description(offer.clone()).await?;
+        self.signaling
+            .on_signal(Signal::Offer(offer.into_gateway()));
+
+        Ok(())
+    }
+
+    /// Handles one signal received from the browser-side gateway session input.
+    ///
+    /// Forward every [`Signal`] read from the gateway session input to this
+    /// method. It applies answers and ICE candidates, or creates and applies an
+    /// answer when the browser sent an offer.
+    ///
+    /// This is the input direction. Signals produced while handling the input
+    /// are delivered to the gateway session output through
+    /// [`MediaSessionSignaling::on_signal`].
+    pub async fn on_signal(&mut self, signal: Signal) -> Result<()> {
+        match signal {
+            Signal::Offer(offer) => {
+                if self.remote_description {
+                    return Err(MediaSessionError::RemoteDescriptionAlreadySet);
+                }
+
+                self.apply_remote_description(offer).await?;
+                let answer = self.peer.create_answer().await?;
+                self.peer.set_local_description(answer.clone()).await?;
+                self.signaling
+                    .on_signal(Signal::Answer(answer.into_gateway()));
+            }
+            Signal::Answer(answer) => {
+                if self.remote_description {
+                    return Err(MediaSessionError::RemoteDescriptionAlreadySet);
+                }
+
+                self.apply_remote_description(answer).await?;
+            }
+            Signal::IceCandidate(candidate) => {
+                if self.remote_description {
+                    self.peer()
+                        .add_ice_candidate(candidate.into_streaming())
+                        .await?;
+                } else {
+                    self.pending_candidates.push(candidate.into_streaming());
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn apply_remote_description(&mut self, description: GatewayDescription) -> Result<()> {
+        if description.sdp.is_empty() {
+            return Err(MediaSessionError::EmptySdp);
+        }
+
+        self.peer
+            .set_remote_description(description.into_streaming())
+            .await?;
+
+        self.remote_description = true;
+
+        for candidate in std::mem::take(&mut self.pending_candidates) {
+            self.peer().add_ice_candidate(candidate).await?;
+        }
+
+        Ok(())
+    }
+
+    fn peer(&self) -> &RTCPeerConnection {
+        &self.peer
+    }
+}
+
+impl Drop for MediaSession {
+    fn drop(&mut self) {
+        if let Some(input) = &self.input {
+            input.lock().stop();
+        }
+    }
+}
+
+struct MediaSessionObserver {
+    signaling: Arc<dyn MediaSessionSignaling>,
+    input: Option<Arc<Mutex<MediaSessionInputChannels>>>,
+}
+
+impl RTCPeerConnectionObserver for MediaSessionObserver {
+    fn on_connection_change(&self, state: PeerConnectionState) {
+        self.signaling.on_state_change(state.into());
+    }
+
+    fn on_ice_candidate(&self, candidate: RTCIceCandidate) {
+        self.signaling
+            .on_signal(Signal::IceCandidate(candidate.into_gateway()));
+    }
+
+    fn on_data_channel(&self, channel: RTCDataChannel) {
+        if channel.label() != INPUT_CHANNEL {
+            return;
+        }
+
+        let Some(input) = &self.input else {
+            return;
+        };
+
+        let mut input = input.lock();
+        let listener = channel.register_sink(MediaSessionInputSink {
+            sender: input.sender.clone(),
+            stop: input.stop.clone(),
+        });
+
+        input.active.push((channel, listener));
+    }
+}
+
+struct MediaSessionInputChannels {
+    sender: SyncSender<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+    active: Vec<(RTCDataChannel, SinkListener)>,
+}
+
+impl MediaSessionInputChannels {
+    fn new() -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = sync_channel::<Vec<u8>>(INPUT_QUEUE);
+        let worker_stop = stop.clone();
+
+        std::thread::Builder::new()
+            .name("nictus-input".to_owned())
+            .spawn(move || {
+                let input = Input;
+
+                while !worker_stop.load(Ordering::Acquire) {
+                    let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(100)) else {
+                        continue;
+                    };
+
+                    match InputMessage::from_msgpack(&bytes) {
+                        Ok(message) => {
+                            if let Err(error) = input.send(&message) {
+                                tracing::warn!(%error, "failed to inject browser input");
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "invalid browser input message");
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            sender,
+            stop,
+            active: Vec::new(),
+        })
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.active.clear();
+    }
+}
+
+struct MediaSessionInputSink {
+    sender: SyncSender<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Sink for MediaSessionInputSink {
+    fn sink(&self, bytes: &[u8]) -> bool {
+        match self.sender.try_send(bytes.to_vec()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Disconnected(_)) => {
+                self.stop.store(true, Ordering::Release);
+                false
+            }
+        }
+    }
+
+    fn close(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+struct MediaSessionAudioSink {
+    track: Arc<MediaStreamTrack<AudioTrack>>,
+}
+
+impl AudioSink for MediaSessionAudioSink {
+    fn on_audio(&self, frame: &CapturedAudioFrame<'_>) {
+        self.track.add_frame(&AudioFrame {
+            frames: frame.frames() as usize,
+            channels: usize::from(frame.channels()),
+            sample_rate: frame.sample_rate() as i32,
+            timestamp_ms: frame.timestamp().as_millis() as i64,
+            samples: frame.samples().to_vec(),
+        });
+    }
+}
+
+struct MediaSessionVideoSink {
+    track: Arc<MediaStreamTrack<VideoTrack>>,
+    origin_us: Mutex<Option<i64>>,
+    failed: AtomicBool,
+    signaling: Arc<dyn MediaSessionSignaling>,
+}
+
+impl MediaSessionVideoSink {
+    fn fail(&self, message: &str) {
+        if !self.failed.swap(true, Ordering::AcqRel) {
+            tracing::error!("{message}");
+            self.signaling.on_error(message);
+        }
+    }
+}
+
+impl FrameSink for MediaSessionVideoSink {
+    fn on_frame(&self, frame: &CapturedFrame) {
+        let Some(texture) = frame.texture_arc() else {
+            self.fail("capture produced a frame without a retained D3D11 texture");
+
+            return;
+        };
+
+        let now_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_micros() as i64)
+            .unwrap_or_default();
+
+        let origin = {
+            let mut origin = self.origin_us.lock();
+            *origin.get_or_insert(now_us - frame.timestamp().as_micros() as i64)
+        };
+
+        let timestamp_us = origin + frame.timestamp().as_micros() as i64;
+        let rtp_timestamp = ((timestamp_us.max(0) as u128 * 90) / 1000) as u32;
+        let video = VideoFrame::d3d11(
+            VideoFrameType::Delta,
+            texture,
+            0,
+            frame.width(),
+            frame.height(),
+            timestamp_us.max(0) as u64,
+            rtp_timestamp,
+        );
+
+        if !self.track.add_frame(&video) {
+            self.fail("WebRTC rejected the converted D3D11 video frame");
+        }
+    }
+}
+
+fn start_audio_capture(
+    config: Option<&AudioCaptureOptions>,
+    track: Option<&Arc<MediaStreamTrack<AudioTrack>>>,
+) -> Result<Option<AudioCapture>> {
+    let (Some(config), Some(track)) = (config, track) else {
+        return Ok(None);
+    };
+
+    let mut capture = AudioCapture::new_with_options(
+        config.clone(),
+        MediaSessionAudioSink {
+            track: track.clone(),
+        },
+    )?;
+
+    capture.start()?;
+
+    Ok(Some(capture))
+}
+
+fn start_screen_capture(
+    monitor: MonitorInfo,
+    config: &MediaSessionConfig,
+    video: &gateway::VideoSettings,
+    track: Arc<MediaStreamTrack<VideoTrack>>,
+    signaling: &Arc<dyn MediaSessionSignaling>,
+) -> Result<Capture> {
+    let mut capture = Capture::new_with_options(
+        monitor.id,
+        MediaSessionVideoSink {
+            track,
+            origin_us: Mutex::new(None),
+            failed: AtomicBool::new(false),
+            signaling: signaling.clone(),
+        },
+        CaptureOptions {
+            output_fps: f64::from(video.fps),
+            cursor: config.cursor,
+            draw_border: config.draw_border,
+            output: CaptureOutput::Converted(VideoOutput {
+                width: video.resolution.width,
+                height: video.resolution.height,
+                format: CapturedPixelFormat::Nv12,
+                scaling: ScalingMode::Stretch,
+                shared: true,
+            }),
+        },
+    )?;
+
+    capture.start()?;
+
+    Ok(capture)
+}
+
+/// Creates and starts one capture-backed media session.
+///
+/// Capture begins before this future resolves. Signals received from the
+/// gateway session input are passed to [`MediaSession::on_signal`]. Signals
+/// produced while handling them are delivered through
+/// [`MediaSessionSignaling::on_signal`].
+///
+/// The application must call [`crate::initialize`] before this function.
+///
+/// ```no_run
+/// use nictus::{
+///     gateway::{self, Session, Signal},
+///     session::{MediaSessionConfig, MediaSessionError, MediaSessionSignaling},
+///     Nictus,
+///     capture,
+/// };
+///
+/// struct Signaling;
+///
+/// impl MediaSessionSignaling for Signaling {
+///     fn on_signal(&self, signal: Signal) {
+///         // Send this to the gateway session output associated with the browser.
+///         println!("{signal:?}");
+///     }
+/// }
+///
+/// # async fn run(session: Session) -> Result<(), MediaSessionError> {
+/// nictus::initialize();
+/// let monitor = capture::list_monitors()
+///     .map_err(MediaSessionError::Capture)?
+///     .into_iter()
+///     .next()
+///     .ok_or(MediaSessionError::NoDisplay)?;
+/// let mut media_session =
+///     Nictus::create_media_session(MediaSessionConfig::new(monitor), session, Signaling).await?;
+/// // Call `media_session.start().await?` instead when this side is the offerer.
+/// // Forward every gateway input signal to the SDK:
+/// // for each signal received from the gateway input:
+/// // media_session.on_signal(signal).await?;
+/// drop(media_session);
+/// # Ok(())
+/// # }
+/// ```
+pub async fn create_media_session<H>(
+    config: MediaSessionConfig,
+    session: Session,
+    signaling: H,
+) -> Result<MediaSession>
+where
+    H: MediaSessionSignaling + 'static,
+{
+    crate::ensure_initialized()?;
+    config.validate(&session)?;
+
+    let monitor = config.monitor.clone();
+    let signaling: Arc<dyn MediaSessionSignaling> = Arc::new(signaling);
+    let input = config
+        .input_enabled
+        .then(MediaSessionInputChannels::new)
+        .transpose()?
+        .map(|input| Arc::new(Mutex::new(input)));
+
+    let observer = MediaSessionObserver {
+        signaling: signaling.clone(),
+        input: input.clone(),
+    };
+
+    let rtc = RTCConfigurationBuilder::default()
+        .set_ice_servers(
+            session
+                .ice_servers
+                .iter()
+                .cloned()
+                .map(IntoStreaming::into_streaming)
+                .collect(),
+        )
+        .set_ice_candidate_pool_size(4)
+        .build();
+
+    let peer = RTCPeerConnection::new(
+        &rtc,
+        VideoCodecConfig {
+            encoder: Some(session.settings.codec.into_streaming()),
+            decoder: None,
+        },
+        observer,
+    )?;
+
+    let video_track = Arc::new(MediaStreamTrack::<VideoTrack>::new("screen")?);
+    let audio_track = config
+        .audio
+        .as_ref()
+        .map(|_| MediaStreamTrack::<AudioTrack>::new("system-audio"))
+        .transpose()?
+        .map(Arc::new);
+
+    if let Some(audio_track) = &audio_track {
+        peer.add_track(audio_track.as_ref().clone(), "stream")
+            .await?;
+    }
+
+    let max_bitrate_bps = session.settings.bitrate_kbps.saturating_mul(1000);
+    peer.add_video_track(
+        video_track.as_ref().clone(),
+        "stream",
+        VideoSenderParameters {
+            min_bitrate_bps: max_bitrate_bps.min(MIN_VIDEO_BITRATE_BPS),
+            max_bitrate_bps,
+            max_framerate: f64::from(session.settings.fps),
+        },
+    )
+    .await?;
+
+    let audio_capture = start_audio_capture(config.audio.as_ref(), audio_track.as_ref())?;
+    let screen_capture =
+        start_screen_capture(monitor, &config, &session.settings, video_track, &signaling)?;
+
+    Ok(MediaSession {
+        session,
+        signaling,
+        _screen_capture: screen_capture,
+        _audio_capture: audio_capture,
+        input,
+        peer,
+        remote_description: false,
+        pending_candidates: Vec::new(),
+    })
+}

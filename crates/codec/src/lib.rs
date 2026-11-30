@@ -81,8 +81,9 @@ use std::{
 
 use ffmpeg_sys_next::{
     AV_PKT_FLAG_KEY, AVDictionary, AVFrame, AVPacket, av_dict_free, av_dict_set, av_frame_alloc,
-    av_frame_free, av_packet_unref,
+    av_frame_free, av_log_set_callback, av_packet_unref,
 };
+
 use hal::{EncoderHardware, HardwareBackend, HardwareError, Texture};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -637,5 +638,110 @@ impl Drop for PacketRef<'_> {
         unsafe {
             av_packet_unref(self.ptr);
         }
+    }
+}
+
+mod logger {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    use ffmpeg_sys_next::va_list;
+
+    #[repr(C)]
+    #[derive(Debug)]
+    #[allow(dead_code)]
+    enum LoggerLevel {
+        Panic = 0,
+        Fatal = 8,
+        Error = 16,
+        Warn = 24,
+        Info = 32,
+        Verbose = 40,
+        Debug = 48,
+        Trace = 56,
+    }
+
+    unsafe extern "C" {
+        // Write formatted data from variable argument list to sized buffer
+        // Composes a string with the same text that would be printed if format was used
+        // on printf, but using the elements in the variable argument list identified by
+        // arg instead of additional function arguments and storing the resulting
+        // content as a C string in the buffer pointed by s (taking n as the maximum
+        // buffer capacity to fill).
+        //
+        // If the resulting string would be longer than n-1 characters, the remaining
+        // characters are discarded and not stored, but counted for the value returned
+        // by the function.
+        //
+        // Internally, the function retrieves arguments from the list identified by arg
+        // as if va_arg was used on it, and thus the state of arg is likely to be
+        // altered by the call.
+        //
+        // In any case, arg should have been initialized by va_start at some point
+        // before the call, and it is expected to be released by va_end at some point
+        // after the call.
+        #[allow(improper_ctypes)]
+        fn vsnprintf(s: *mut c_char, n: usize, format: *const c_char, args: va_list) -> c_int;
+    }
+
+    #[allow(improper_ctypes_definitions)]
+    pub unsafe extern "C" fn logger_proc(
+        _: *mut c_void,
+        level: c_int,
+        message: *const c_char,
+        args: va_list,
+    ) {
+        let mut chars: [c_char; 1024] = [0; 1024];
+        unsafe { vsnprintf(chars.as_mut_ptr(), chars.len(), message, args) };
+
+        if let Ok(message) = unsafe { CStr::from_ptr(chars.as_ptr()) }.to_str() {
+            let severity: LoggerLevel = unsafe { std::mem::transmute(level) };
+            match severity {
+                LoggerLevel::Verbose | LoggerLevel::Debug | LoggerLevel::Trace => {
+                    tracing::debug!(target: "codec", "{message}");
+                }
+                LoggerLevel::Info => {
+                    tracing::info!(target: "codec", "{message}");
+                }
+                LoggerLevel::Warn => {
+                    tracing::warn!(target: "codec", "{message}");
+                }
+                LoggerLevel::Error | LoggerLevel::Fatal | LoggerLevel::Panic => {
+                    tracing::error!(target: "codec", "{message}");
+                }
+            }
+        }
+    }
+}
+
+/// Routes FFmpeg log messages through the `tracing` `codec` target.
+///
+/// FFmpeg stores this callback process-wide, so installation affects every
+/// encoder, decoder, and probe context in the current process. Call this once
+/// during runtime initialization, before codec work that may emit diagnostics.
+/// Installing the callback again simply replaces the active FFmpeg logger.
+///
+/// The callback may run concurrently from FFmpeg worker threads. Logging must
+/// therefore remain thread-safe, and callers must not assume that the callback
+/// is tied to the lifetime of an individual codec instance.
+///
+/// ```no_run
+/// nictus_codec::set_log_handler();
+/// // Run codec work.
+/// nictus_codec::remove_log_handler();
+/// ```
+pub fn set_log_handler() {
+    unsafe {
+        av_log_set_callback(Some(logger::logger_proc));
+    }
+}
+
+/// Restores FFmpeg's default process-wide logging callback.
+///
+/// Call this after all codec contexts have been dropped and before a host
+/// runtime uninstalls its tracing subscriber. Because FFmpeg logging is global,
+/// removing the callback also affects any other FFmpeg users in the process.
+pub fn remove_log_handler() {
+    unsafe {
+        av_log_set_callback(None);
     }
 }

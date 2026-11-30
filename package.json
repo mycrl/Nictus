@@ -11,6 +11,7 @@
     },
     "workspaces": [
         "./renderer",
-        "./crates/gateway"
+        "./crates/gateway",
+        "./sdk/typescript"
     ]
 }

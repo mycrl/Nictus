@@ -1,15 +1,17 @@
 use std::{sync::Arc, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures_util::{StreamExt, stream::BoxStream};
 use gateway::{
     GatewayFault, Session as SessionConfig, SessionFuture, SessionHandler, SignalInput,
     SignalOutput, VideoCapabilities, VideoCodec, VideoResolution, node::NodeClient,
 };
+use protorpc::routers::Routes;
+use tokio_yamux::{Config as YamuxConfig, Session as YamuxSession};
 
 use streaming::codec::VideoCodecId;
 
-use crate::{config::Config, monitor, session::Session};
+use crate::{config::Config, monitor, session::Session, transport};
 
 /// One registered node and its heartbeat lifecycle.
 pub struct Node;
@@ -47,8 +49,17 @@ impl Node {
         }
 
         let websocket_url = config.server.websocket_url()?;
-        let client = NodeClient::connect(
-            &websocket_url,
+        let io = transport::connect(&websocket_url).await?;
+        let mut connection = YamuxSession::new_client(io, YamuxConfig::default());
+        let routes = Arc::new(Routes::new());
+        let mut host_service = tokio::spawn(gateway::node::serve_host_sessions(
+            routes.clone(),
+            Arc::new(HostSessions {
+                config: config.clone(),
+            }),
+        ));
+        let client = NodeClient::register(
+            transport::YamuxTransport::new(connection.control()),
             config.server.name.clone(),
             VideoCapabilities {
                 codecs: streaming::codec::VideoCodecCatalog::available()
@@ -62,11 +73,16 @@ impl Node {
                 resolutions,
                 frame_rates,
             },
-            HostSessions {
-                config: config.clone(),
-            },
         )
-        .await?;
+        .await;
+        let client = match client {
+            Ok(client) => client,
+            Err(error) => {
+                host_service.abort();
+
+                return Err(error);
+            }
+        };
 
         tracing::info!(
             node_id = %client.node_id(),
@@ -74,7 +90,7 @@ impl Node {
             "host registered"
         );
 
-        let heartbeat = {
+        let mut heartbeat = {
             let client = client.clone();
             let interval = Duration::from_secs(config.server.heartbeat_seconds.max(1));
 
@@ -82,25 +98,46 @@ impl Node {
                 loop {
                     tokio::time::sleep(interval).await;
 
-                    client.heartbeat().await?;
+                    client.send_heartbeat().await?;
                 }
             })
         };
 
-        let snapshot = config.snapshot.enabled.then(|| {
-            tokio::spawn(monitor::Monitor::run(
-                client.node_id().to_owned(),
-                config.clone(),
-            ))
-        });
+        let snapshot = config
+            .snapshot
+            .enabled
+            .then(|| tokio::spawn(monitor::Monitor::run(client.clone(), config.clone())));
 
-        let result = heartbeat.await;
+        let result = tokio::select! {
+            result = drive_connection(&mut connection, routes) => result,
+            result = &mut heartbeat => result?,
+            result = &mut host_service => {
+                result?;
+
+                Ok(())
+            }
+        };
         if let Some(snapshot) = snapshot {
             snapshot.abort();
         }
+        heartbeat.abort();
+        host_service.abort();
 
-        result?
+        result
     }
+}
+
+async fn drive_connection(
+    connection: &mut YamuxSession<transport::WebSocketIo>,
+    routes: Arc<Routes>,
+) -> Result<()> {
+    while let Some(stream) = connection.next().await {
+        routes
+            .add_stream(stream.context("yamux stream failed")?.into())
+            .await;
+    }
+
+    Ok(())
 }
 
 struct HostSessions {
