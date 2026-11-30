@@ -11,10 +11,18 @@ use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::Subscribe
 
 use crate::{config::Config, node::Node};
 
+/// Requests the high-performance NVIDIA GPU through the NVIDIA Optimus driver
+/// convention. The driver reads this exported data symbol from the executable.
+/// A low bit of `1` expresses the preference; it does not force an explicit
+/// DXGI adapter selection.
 #[unsafe(no_mangle)]
 #[used]
 pub static NvOptimusEnablement: u32 = 1;
 
+/// Requests the high-performance AMD GPU through the AMD PowerXpress driver
+/// convention. The driver reads this exported data symbol from the executable.
+/// A value of `1` expresses the preference; it does not override an adapter
+/// selected explicitly by the application or the user.
 #[unsafe(no_mangle)]
 #[used]
 pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
