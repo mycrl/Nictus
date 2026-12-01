@@ -15,8 +15,7 @@ axum = { version = "0.8", features = ["ws"] }
 clap = { workspace = true }
 futures-util = { workspace = true }
 parking_lot = { workspace = true }
-gateway = { workspace = true }
-protorpc = { workspace = true }
+nictus = { workspace = true, default-features = false }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-yamux = { workspace = true }

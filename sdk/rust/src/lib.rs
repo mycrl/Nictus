@@ -1,40 +1,58 @@
-//! High-level Nictus media streaming SDK.
+//! High-level Nictus SDK.
 //!
-//! [`session::MediaSession`] owns display and audio capture, WebRTC tracks, optional
-//! browser input, and the signaling state machine. Applications implement
-//! [`session::MediaSessionSignaling`] and exchange gateway [signals](gateway::Signal)
-//! without operating WebRTC directly.
+//! The default `media` feature enables Windows capture, WebRTC media sessions,
+//! browser input, and the associated codec stack. Disable default features to
+//! use only the shared gateway and protorpc exports.
 
+#[cfg(feature = "media")]
 pub mod session;
 
+#[cfg(feature = "media")]
 use std::sync::{
     LazyLock,
     atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(feature = "media")]
 pub use capture;
+#[cfg(feature = "media")]
 pub use codec;
 pub use gateway;
+#[cfg(feature = "media")]
 pub use input;
+#[cfg(feature = "media")]
+pub use interop;
+pub use protorpc;
+#[cfg(feature = "media")]
 pub use streaming;
 
+#[cfg(feature = "media")]
 static INITIALIZED: LazyLock<AtomicBool> = LazyLock::new(|| AtomicBool::new(false));
 
 /// Initializes process-wide capture, WebRTC, and log handling.
 ///
 /// Repeated calls are safe. The function returns whether initialization was
 /// attempted successfully by the underlying runtime setup.
+#[cfg(feature = "media")]
 pub fn initialize() -> bool {
-    if !INITIALIZED.load(Ordering::Relaxed) {
-        codec::set_log_handler();
-        streaming::logger::set_log_handler();
-
-        if let Err(error) = capture::initialize_runtime() {
-            tracing::error!(target: "nictus", "{error}");
-        }
-
-        INITIALIZED.store(true, Ordering::Relaxed);
+    if INITIALIZED.load(Ordering::Acquire) {
+        return true;
     }
+
+    if let Err(error) = capture::initialize_runtime() {
+        tracing::error!(target: "nictus", "{error}");
+
+        return false;
+    }
+
+    if let Err(error) = streaming::initialize() {
+        tracing::error!(target: "nictus", "{error:?}");
+
+        return false;
+    }
+
+    codec::set_log_handler();
+    INITIALIZED.store(true, Ordering::Release);
 
     true
 }
@@ -42,15 +60,15 @@ pub fn initialize() -> bool {
 /// Releases process-wide SDK hooks.
 ///
 /// All [`session::MediaSession`] values must be dropped before calling this function.
+#[cfg(feature = "media")]
 pub fn shutdown() {
-    if INITIALIZED.load(Ordering::Relaxed) {
+    if INITIALIZED.swap(false, Ordering::AcqRel) {
         codec::remove_log_handler();
-        streaming::logger::remove_log_handler();
-
-        INITIALIZED.store(false, Ordering::Relaxed);
+        streaming::shutdown();
     }
 }
 
+#[cfg(feature = "media")]
 pub(crate) fn ensure_initialized() -> session::Result<()> {
     if INITIALIZED.load(Ordering::Acquire) {
         Ok(())
@@ -60,8 +78,10 @@ pub(crate) fn ensure_initialized() -> session::Result<()> {
 }
 
 /// Convenience SDK facade.
+#[cfg(feature = "media")]
 pub struct Nictus;
 
+#[cfg(feature = "media")]
 impl Nictus {
     /// Creates one capture-backed media session.
     ///

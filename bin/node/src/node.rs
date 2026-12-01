@@ -2,16 +2,19 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use futures_util::{StreamExt, stream::BoxStream};
-use gateway::{
-    GatewayFault, Session as SessionConfig, SessionFuture, SessionHandler, SignalInput,
-    SignalOutput, VideoCapabilities, VideoCodec, VideoResolution, node::NodeClient,
+use nictus::{
+    gateway::{
+        GatewayFault, Session as SessionConfig, SessionFuture, SessionHandler, Signal, SignalInput,
+        SignalOutput, VideoCapabilities, VideoCodec, VideoResolution,
+        node::{NodeClient, serve_host_sessions},
+    },
+    protorpc::routers::Routes,
+    streaming::codec::{VideoCodecCatalog, VideoCodecId},
 };
-use protorpc::routers::Routes;
+
 use tokio_yamux::{Config as YamuxConfig, Session as YamuxSession};
 
-use streaming::codec::VideoCodecId;
-
-use crate::{config::Config, monitor, session::Session, transport};
+use crate::{config::Config, monitor, session::HostSession, transport};
 
 /// One registered node and its heartbeat lifecycle.
 pub struct Node;
@@ -52,7 +55,7 @@ impl Node {
         let io = transport::connect(&websocket_url).await?;
         let mut connection = YamuxSession::new_client(io, YamuxConfig::default());
         let routes = Arc::new(Routes::new());
-        let mut host_service = tokio::spawn(gateway::node::serve_host_sessions(
+        let mut host_service = tokio::spawn(serve_host_sessions(
             routes.clone(),
             Arc::new(HostSessions {
                 config: config.clone(),
@@ -62,7 +65,7 @@ impl Node {
             transport::YamuxTransport::new(connection.control()),
             config.server.name.clone(),
             VideoCapabilities {
-                codecs: streaming::codec::VideoCodecCatalog::available()
+                codecs: VideoCodecCatalog::available()
                     .into_iter()
                     .filter(|codec| codec.encoder_available)
                     .map(|codec| match codec.id {
@@ -151,12 +154,13 @@ impl SessionHandler for HostSessions {
         Box::pin(async move {
             let (output, receiver) = futures_channel::mpsc::channel(32);
 
-            Session::spawn(output, input, session, &config)
+            HostSession::spawn(output, input, session, &config)
                 .map_err(|error| GatewayFault::new(format!("{error:#}")))?;
 
-            Ok(Box::pin(receiver.map(Ok))
-                as BoxStream<'static, Result<gateway::Signal, GatewayFault>>
-                as SignalOutput)
+            Ok(
+                Box::pin(receiver.map(Ok)) as BoxStream<'static, Result<Signal, GatewayFault>>
+                    as SignalOutput,
+            )
         })
     }
 }

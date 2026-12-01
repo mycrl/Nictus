@@ -1,8 +1,8 @@
 use std::{fs, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail};
+use nictus::streaming::VideoResolution;
 use serde::Deserialize;
-use streaming::VideoResolution;
 use url::Url;
 
 #[derive(Clone, Debug, Deserialize)]

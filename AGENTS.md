@@ -22,11 +22,13 @@ codec, D3D11, and FFmpeg.
 
 Nictus is a low-latency Windows desktop capture and WebRTC streaming system.
 
-- `bin/node`: Host process. It registers with the gateway, captures the display
-  and system audio, creates WebRTC sessions, injects browser input, and uploads
-  preview snapshots.
+- `bin/node`: Host process. It owns gateway registration, session threads,
+  preview snapshots, and transport lifecycle. Media-session capture, WebRTC,
+  browser input, and signaling are delegated to `sdk/rust`.
 - `bin/router`: Central HTTP and static browser server. One HTTP server exposes
   the browser WebSocket, node WebSocket, snapshot routes, and renderer files.
+  It depends on `nictus` with `default-features = false` and uses the SDK's
+  re-exported `gateway` and `protorpc` modules.
 - `crates/gateway`: transport-neutral protorpc services, clients, node discovery,
   browser events, session forwarding, and snapshot RPCs. It builds for native
   and wasm. Physical WebSocket and yamux ownership belongs to `bin/router` and
@@ -53,6 +55,13 @@ Nictus is a low-latency Windows desktop capture and WebRTC streaming system.
 - `renderer`: React browser application. It implements the SDK transport,
   binds media to DOM elements, provides UI, and must not reintroduce mock node
   or media data.
+- `sdk/rust`: High-level native SDK exposed as the `nictus` crate. Crate-level
+  initialization and the `Nictus` facade live in `lib.rs`; `session.rs` owns
+  `MediaSession` capture, WebRTC, input, and signaling behavior behind the
+  default `media` feature. With that feature disabled, only the shared gateway
+  and protorpc APIs remain available. The media feature also re-exports
+  `interop`; applications should use `nictus::interop` instead of depending on
+  the interop crate directly.
 
 The browser SDK exposes `StreamingService` as its unified streaming entry point.
 It creates tracked `StreamingConnection` objects but does not own a Gateway.

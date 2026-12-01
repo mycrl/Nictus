@@ -8,14 +8,17 @@ use std::{
 
 use anyhow::{Context as AnyhowContext, Result};
 use futures_util::{SinkExt, StreamExt};
-use protorpc::{
+use nictus::protorpc::{
+    self,
     result::IoResult,
     transport::{IOStream, Transport},
 };
+
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
+
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tokio_yamux::Control;
 

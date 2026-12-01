@@ -11,16 +11,10 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = { workspace = true }
-capture = { workspace = true }
 clap = { workspace = true }
-codec = { workspace = true }
 futures-channel = "0.3"
 futures-util = { workspace = true }
-input = { workspace = true }
-parking_lot = { workspace = true }
-gateway = { workspace = true }
-protorpc = { workspace = true }
-streaming = { workspace = true }
+nictus = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { version = "0.29", features = [

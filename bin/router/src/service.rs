@@ -4,8 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gateway::{
-    GatewayFault, Node, NodeEvent, NodeOfflineReason, RTCIceServer, Session, SessionInfo,
+use nictus::gateway::{
+    self, GatewayFault, Node, NodeEvent, NodeOfflineReason, RTCIceServer, Session, SessionInfo,
     SessionParams, Snapshot, VideoCapabilities, server::NodeTransport,
 };
 

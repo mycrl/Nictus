@@ -6,7 +6,7 @@ mod transport;
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Result, bail};
 use clap::Parser;
 use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -57,17 +57,16 @@ async fn main() -> Result<()> {
 
     let config = Config::load(&args.config)?;
 
-    capture::initialize_runtime().context("failed to initialize capture runtime")?;
-
-    streaming::initialize()
-        .map_err(|error| anyhow::anyhow!("failed to initialize WebRTC: {error:?}"))?;
+    if !nictus::initialize() {
+        bail!("failed to initialize the Nictus SDK");
+    }
 
     let result = tokio::select! {
         result = Node::run(config) => result,
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
 
-    streaming::shutdown();
+    nictus::shutdown();
 
     result
 }

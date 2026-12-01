@@ -4,13 +4,17 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use capture::{MonitorInfo, list_monitors, snapshot as capture_snapshot};
-use gateway::node::NodeClient;
 use image::{
     ExtendedColorType, RgbImage,
     codecs::jpeg::JpegEncoder,
     imageops::{self, FilterType},
 };
+
+use nictus::{
+    capture::{MonitorInfo, list_monitors, snapshot as capture_snapshot},
+    gateway::node::NodeClient,
+};
+
 use tokio::task::spawn_blocking;
 
 use crate::config::Config;

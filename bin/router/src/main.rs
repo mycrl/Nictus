@@ -8,7 +8,7 @@ use anyhow::Result;
 use axum::{Router, routing::get_service};
 
 use clap::Parser;
-use gateway::RTCIceServer;
+use nictus::gateway::RTCIceServer;
 use tokio::net::TcpListener;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing_subscriber::EnvFilter;

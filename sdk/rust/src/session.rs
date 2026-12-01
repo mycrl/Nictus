@@ -120,6 +120,8 @@ pub struct MediaSessionConfig {
     pub monitor: MonitorInfo,
     /// Optional system-audio loopback configuration.
     pub audio: Option<AudioCaptureOptions>,
+    /// Number of ICE candidates gathered before a local description is set.
+    pub ice_candidate_pool_size: u8,
     /// Whether Windows Graphics Capture includes the cursor.
     pub cursor: bool,
     /// Whether Windows Graphics Capture draws its border.
@@ -134,6 +136,7 @@ impl MediaSessionConfig {
         Self {
             monitor,
             audio: None,
+            ice_candidate_pool_size: 4,
             cursor: true,
             draw_border: false,
             input_enabled: false,
@@ -633,7 +636,7 @@ where
                 .map(IntoStreaming::into_streaming)
                 .collect(),
         )
-        .set_ice_candidate_pool_size(4)
+        .set_ice_candidate_pool_size(config.ice_candidate_pool_size)
         .build();
 
     let peer = RTCPeerConnection::new(
