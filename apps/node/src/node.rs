@@ -53,8 +53,10 @@ impl Node {
 
         let websocket_url = config.server.websocket_url()?;
         let io = transport::connect(&websocket_url).await?;
-        let mut connection = YamuxSession::new_client(io, YamuxConfig::default());
+        let connection = YamuxSession::new_client(io, YamuxConfig::default());
+        let control = connection.control();
         let routes = Arc::new(Routes::new());
+        let mut connection_task = tokio::spawn(drive_connection(connection, routes.clone()));
         let mut host_service = tokio::spawn(serve_host_sessions(
             routes.clone(),
             Arc::new(HostSessions {
@@ -62,7 +64,7 @@ impl Node {
             }),
         ));
         let client = NodeClient::register(
-            transport::YamuxTransport::new(connection.control()),
+            transport::YamuxTransport::new(control),
             config.server.name.clone(),
             VideoCapabilities {
                 codecs: VideoCodecCatalog::available()
@@ -81,6 +83,7 @@ impl Node {
         let client = match client {
             Ok(client) => client,
             Err(error) => {
+                connection_task.abort();
                 host_service.abort();
 
                 return Err(error);
@@ -112,7 +115,7 @@ impl Node {
             .then(|| tokio::spawn(monitor::Monitor::run(client.clone(), config.clone())));
 
         let result = tokio::select! {
-            result = drive_connection(&mut connection, routes) => result,
+            result = &mut connection_task => result?,
             result = &mut heartbeat => result?,
             result = &mut host_service => {
                 result?;
@@ -124,6 +127,7 @@ impl Node {
             snapshot.abort();
         }
         heartbeat.abort();
+        connection_task.abort();
         host_service.abort();
 
         result
@@ -131,7 +135,7 @@ impl Node {
 }
 
 async fn drive_connection(
-    connection: &mut YamuxSession<transport::WebSocketIo>,
+    mut connection: YamuxSession<transport::WebSocketIo>,
     routes: Arc<Routes>,
 ) -> Result<()> {
     while let Some(stream) = connection.next().await {
