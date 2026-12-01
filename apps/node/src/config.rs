@@ -1,7 +1,16 @@
 use std::{fs, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail};
-use nictus::streaming::VideoResolution;
+use nictus::{
+    gateway::VideoCodec,
+    streaming::{
+        VideoResolution,
+        codec::{
+            VideoCodec as VideoCodecImplementation, VideoCodecCatalog, VideoCodecId, VideoCodecType,
+        },
+    },
+};
+
 use serde::Deserialize;
 use url::Url;
 
@@ -150,11 +159,100 @@ pub struct Streaming {
     /// Number of candidates gathered before the offer is sent.
     #[serde(default = "Streaming::default_ice_candidate_pool_size")]
     pub ice_candidate_pool_size: u8,
+    /// Video codecs advertised to browsers.
+    #[serde(default = "Streaming::default_codecs")]
+    pub codecs: Vec<VideoCodec>,
+    /// Exact encoder implementation names selected per codec.
+    #[serde(default)]
+    pub encoders: Encoders,
 }
 
 impl Streaming {
+    /// Returns whether `codec` may be advertised and selected.
+    pub fn codec_enabled(&self, codec: VideoCodec) -> bool {
+        self.codecs.contains(&codec)
+    }
+
+    /// Resolves the configured encoder for one codec.
+    pub fn encoder(&self, codec: VideoCodec) -> Result<Option<VideoCodecImplementation>> {
+        if !self.codec_enabled(codec) {
+            bail!("codec {codec:?} is disabled in streaming.codecs");
+        }
+
+        let Some(name) = self.encoder_name(codec) else {
+            return Ok(None);
+        };
+        let codec_id = Self::codec_id(codec);
+
+        VideoCodecCatalog::encoder_implementations(codec_id)
+            .into_iter()
+            .find(|implementation| {
+                implementation.ty() == VideoCodecType::Encoder(codec_id)
+                    && implementation.codec_name() == name
+            })
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("unsupported encoder `{name}` for {codec:?}"))
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.codecs.is_empty() {
+            bail!("streaming.codecs must not be empty");
+        }
+
+        for codec in &self.codecs {
+            let id = Self::codec_id(*codec);
+            let implementations = VideoCodecCatalog::encoder_implementations(id);
+            if implementations.is_empty() {
+                bail!("streaming.codecs contains unavailable codec {codec:?}");
+            }
+
+            if let Some(name) = self.encoder_name(*codec)
+                && !implementations.iter().any(|implementation| {
+                    implementation.ty() == VideoCodecType::Encoder(id)
+                        && implementation.codec_name() == name
+                })
+            {
+                let supported = implementations
+                    .iter()
+                    .map(|implementation| implementation.codec_name())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+
+                bail!(
+                    "unsupported encoder `{name}` for {codec:?}; available encoders: {supported}"
+                );
+            }
+        }
+
+        for codec in [VideoCodec::H264, VideoCodec::Av1] {
+            if self.encoder_name(codec).is_some() && !self.codec_enabled(codec) {
+                bail!("streaming.encoders configures disabled codec {codec:?}");
+            }
+        }
+
+        Ok(())
+    }
+
+    fn encoder_name(&self, codec: VideoCodec) -> Option<&str> {
+        match codec {
+            VideoCodec::H264 => self.encoders.h264.as_deref(),
+            VideoCodec::Av1 => self.encoders.av1.as_deref(),
+        }
+    }
+
+    fn codec_id(codec: VideoCodec) -> VideoCodecId {
+        match codec {
+            VideoCodec::H264 => VideoCodecId::H264,
+            VideoCodec::Av1 => VideoCodecId::AV1,
+        }
+    }
+
     fn default_ice_candidate_pool_size() -> u8 {
         4
+    }
+
+    fn default_codecs() -> Vec<VideoCodec> {
+        vec![VideoCodec::H264, VideoCodec::Av1]
     }
 }
 
@@ -162,8 +260,19 @@ impl Default for Streaming {
     fn default() -> Self {
         Self {
             ice_candidate_pool_size: Self::default_ice_candidate_pool_size(),
+            codecs: Self::default_codecs(),
+            encoders: Encoders::default(),
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Encoders {
+    /// Exact FFmpeg encoder name for H.264.
+    pub h264: Option<String>,
+    /// Exact FFmpeg encoder name for AV1.
+    pub av1: Option<String>,
 }
 
 /// Node runtime configuration.
@@ -234,6 +343,8 @@ impl Config {
             {
                 bail!("capture.frame-rates must be between 1 and 1000");
             }
+
+            config.streaming.validate()?;
         }
 
         Ok(config.into())

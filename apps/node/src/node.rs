@@ -9,7 +9,6 @@ use nictus::{
         node::{NodeClient, serve_host_sessions},
     },
     protorpc::routers::Routes,
-    streaming::codec::{VideoCodecCatalog, VideoCodecId},
 };
 
 use tokio_yamux::{Config as YamuxConfig, Session as YamuxSession};
@@ -63,23 +62,27 @@ impl Node {
                 config: config.clone(),
             }),
         ));
+
         let client = NodeClient::register(
             transport::YamuxTransport::new(control),
             config.server.name.clone(),
             VideoCapabilities {
-                codecs: VideoCodecCatalog::available()
-                    .into_iter()
-                    .filter(|codec| codec.encoder_available)
-                    .map(|codec| match codec.id {
-                        VideoCodecId::H264 => VideoCodec::H264,
-                        VideoCodecId::AV1 => VideoCodec::Av1,
-                    })
-                    .collect::<Vec<_>>(),
+                codecs: {
+                    let mut codecs = Vec::with_capacity(2);
+                    for codec in [VideoCodec::H264, VideoCodec::Av1] {
+                        if config.streaming.codec_enabled(codec) {
+                            codecs.push(codec);
+                        }
+                    }
+
+                    codecs
+                },
                 resolutions,
                 frame_rates,
             },
         )
         .await;
+
         let client = match client {
             Ok(client) => client,
             Err(error) => {
@@ -123,9 +126,11 @@ impl Node {
                 Ok(())
             }
         };
+
         if let Some(snapshot) = snapshot {
             snapshot.abort();
         }
+
         heartbeat.abort();
         connection_task.abort();
         host_service.abort();

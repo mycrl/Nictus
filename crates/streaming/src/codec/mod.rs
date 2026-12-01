@@ -9,7 +9,7 @@
 use std::{ffi::c_char, ptr, slice, sync::Arc};
 
 use anyhow::{Result, anyhow};
-use codec::{RuntimeCodecProbe, VideoCodec, VideoCodecType, VideoFrame, VideoFrameType};
+use codec::{RuntimeCodecProbe, VideoFrame, VideoFrameType};
 
 use crate::cxx::{
     ICodecEncodedImage, ICodecEncoderInfo, ICodecImplementationNameCapacity,
@@ -21,7 +21,7 @@ use crate::cxx::{
     ICodecVideoFrameTypeKey,
 };
 
-pub use codec::VideoCodecId;
+pub use codec::{VideoCodec, VideoCodecId, VideoCodecType};
 
 mod bridge;
 mod decoder;
@@ -52,8 +52,11 @@ pub struct VideoCodecInfo {
 /// Rust implementation when a suitable backend is available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VideoCodecConfig {
-    /// Codec used to encode outgoing video.
+    /// Codec identity used to encode outgoing video.
     pub encoder: Option<VideoCodecId>,
+    /// Exact encoder implementation. `None` selects the first available
+    /// implementation for [`Self::encoder`].
+    pub encoder_implementation: Option<VideoCodec>,
     /// Codec used to decode incoming video.
     pub decoder: Option<VideoCodecId>,
 }
@@ -63,6 +66,7 @@ impl VideoCodecConfig {
     pub fn symmetric(codec: VideoCodecId) -> Self {
         Self {
             encoder: Some(codec),
+            encoder_implementation: None,
             decoder: Some(codec),
         }
     }
@@ -93,10 +97,15 @@ impl VideoCodecCatalog {
         [VideoCodecId::H264, VideoCodecId::AV1]
             .into_iter()
             .filter_map(|id| {
-                let implementations = RuntimeCodecProbe::probe(VideoCodecType::Encoder(id));
+                let implementations = Self::encoder_implementations(id);
                 (!implementations.is_empty()).then(|| VideoCodecInfo::new(id, &implementations))
             })
             .collect()
+    }
+
+    /// Returns encoder implementations available for `id`.
+    pub fn encoder_implementations(id: VideoCodecId) -> Vec<VideoCodec> {
+        RuntimeCodecProbe::probe(VideoCodecType::Encoder(id))
     }
 
     /// Returns the first codec with an available encoder, preferring hardware.

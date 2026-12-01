@@ -367,7 +367,8 @@ impl RTCPeerConnection {
             encoder: codecs
                 .encoder
                 .map(|codec| {
-                    IEncoderFactoryHandle::create(codec).ok_or(RTCError::CodecUnavailable(codec))
+                    IEncoderFactoryHandle::create(codec, codecs.encoder_implementation)
+                        .ok_or(RTCError::CodecUnavailable(codec))
                 })
                 .transpose()?
                 .unwrap_or(ptr::null_mut()),

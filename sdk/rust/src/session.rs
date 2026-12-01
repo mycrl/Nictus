@@ -27,7 +27,7 @@ use interop::{IntoGateway, IntoStreaming};
 use parking_lot::Mutex;
 use streaming::{
     channel::{RTCDataChannel, Sink, SinkListener},
-    codec::VideoCodecConfig,
+    codec::{VideoCodec as EncoderImplementation, VideoCodecConfig, VideoCodecType},
     connection::{RTCConfigurationBuilder, RTCPeerConnection},
     cxx::PeerConnectionState,
     description::RTCIceCandidate,
@@ -102,6 +102,10 @@ pub enum MediaSessionError {
     #[error("video bitrate must be greater than zero")]
     InvalidBitrate,
 
+    /// The selected encoder implementation does not match the session codec.
+    #[error("encoder implementation does not match the session codec")]
+    InvalidEncoderImplementation,
+
     /// A remote description has already been applied.
     #[error("a remote description is already active")]
     RemoteDescriptionAlreadySet,
@@ -126,6 +130,8 @@ pub struct MediaSessionConfig {
     pub audio: Option<AudioCaptureOptions>,
     /// Number of ICE candidates gathered before a local description is set.
     pub ice_candidate_pool_size: u8,
+    /// Exact encoder implementation, or automatic selection when `None`.
+    pub encoder_implementation: Option<EncoderImplementation>,
     /// Whether Windows Graphics Capture includes the cursor.
     pub cursor: bool,
     /// Whether Windows Graphics Capture draws its border.
@@ -141,6 +147,7 @@ impl MediaSessionConfig {
             monitor,
             audio: None,
             ice_candidate_pool_size: 4,
+            encoder_implementation: None,
             cursor: true,
             draw_border: false,
             input_enabled: false,
@@ -164,6 +171,12 @@ impl MediaSessionConfig {
 
         if session.settings.bitrate_kbps == 0 {
             return Err(MediaSessionError::InvalidBitrate);
+        }
+
+        if self.encoder_implementation.is_some_and(|implementation| {
+            implementation.ty() != VideoCodecType::Encoder(session.settings.codec.into_streaming())
+        }) {
+            return Err(MediaSessionError::InvalidEncoderImplementation);
         }
 
         Ok(())
@@ -730,9 +743,10 @@ where
         .map(|_| MediaStreamTrack::<AudioTrack>::new("system-audio"))
         .transpose()?
         .map(Arc::new);
-    let ice_candidate_pool_size = config.ice_candidate_pool_size;
-    let media_active = Arc::new(AtomicBool::new(false));
 
+    let ice_candidate_pool_size = config.ice_candidate_pool_size;
+    let encoder_implementation = config.encoder_implementation;
+    let media_active = Arc::new(AtomicBool::new(false));
     let capture = MediaSessionCaptureController::new(MediaSessionCaptureStartup {
         video: session.settings.clone(),
         config,
@@ -764,6 +778,7 @@ where
         &rtc,
         VideoCodecConfig {
             encoder: Some(session.settings.codec.into_streaming()),
+            encoder_implementation,
             decoder: None,
         },
         observer,

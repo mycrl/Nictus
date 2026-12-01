@@ -300,10 +300,20 @@ unsafe extern "C" fn encoder_destroy(interface: *mut ICodecVideoEncoder) {
 }
 
 impl IEncoderFactoryHandle {
-    pub(crate) fn create(codec_id: VideoCodecId) -> Option<*mut ICodecVideoEncoderFactory> {
-        let codec = RuntimeCodecProbe::probe(VideoCodecType::Encoder(codec_id))
-            .into_iter()
-            .next()?;
+    pub(crate) fn create(
+        codec_id: VideoCodecId,
+        implementation: Option<codec::VideoCodec>,
+    ) -> Option<*mut ICodecVideoEncoderFactory> {
+        let codec = match implementation {
+            Some(codec) if codec.ty() == VideoCodecType::Encoder(codec_id) => {
+                let available = RuntimeCodecProbe::probe(VideoCodecType::Encoder(codec_id));
+                available.contains(&codec).then_some(codec)?
+            }
+            Some(_) => return None,
+            None => RuntimeCodecProbe::probe(VideoCodecType::Encoder(codec_id))
+                .into_iter()
+                .next()?,
+        };
 
         let mut handle = Box::new(Self {
             interface: ICodecVideoEncoderFactory {
