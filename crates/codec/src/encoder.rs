@@ -888,9 +888,7 @@ impl VideoEncoder {
 
             context.bit_rate = i64::from(bitrate);
             context.rc_max_rate = i64::from(max_bitrate);
-            context.rc_min_rate = context.rc_min_rate.min(context.bit_rate);
             context.framerate = av_make_q(i32::from(self.options.fps), 1);
-            context.gop_size = i32::from(self.options.fps) * 2;
         }
 
         Ok(())
