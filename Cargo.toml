@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["./crates/*", "./bin/*", "sdk/rust"]
+members = ["./crates/*", "./apps/*", "sdk/rust"]
 
 [workspace.dependencies]
 anyhow = "1.0"

@@ -10,7 +10,7 @@
         "build:browser": "yarn build:renderer"
     },
     "workspaces": [
-        "./renderer",
+        "./apps/renderer",
         "./crates/gateway",
         "./sdk/typescript"
     ]
