@@ -22,10 +22,10 @@ codec, D3D11, and FFmpeg.
 
 Nictus is a low-latency Windows desktop capture and WebRTC streaming system.
 
-- `bin/node`: Host process. It owns gateway registration, session threads,
+- `apps/node`: Host process. It owns gateway registration, session threads,
   preview snapshots, and transport lifecycle. Media-session capture, WebRTC,
   browser input, and signaling are delegated to `sdk/rust`.
-- `bin/router`: Central HTTP and static browser server. One HTTP server exposes
+- `apps/router`: Central HTTP and static browser server. One HTTP server exposes
   the browser WebSocket, node WebSocket, snapshot routes, and renderer files.
   It depends on `nictus` with `default-features = false` and uses the SDK's
   re-exported `gateway` and `protorpc` modules.
@@ -33,7 +33,7 @@ Nictus is a low-latency Windows desktop capture and WebRTC streaming system.
   browser events, session forwarding, and snapshot RPCs. It builds for native
   and wasm. Its browser wrapper and generated WASM are published as the
   `@nictus/gateway` npm package. Physical WebSocket and yamux ownership belongs
-  to `bin/router` and `bin/node`.
+  to `apps/router` and `apps/node`.
 - `crates/hal`: Windows hardware interop. It owns encoder adapter/device
   selection, shared texture import, keyed-mutex leases, and imported texture
   caches.
@@ -55,7 +55,7 @@ Nictus is a low-latency Windows desktop capture and WebRTC streaming system.
   connections with WebRTC, MediaStream, input, and managed statistics.
   Lower-level WebRTC and input primitives remain available through the
   `./session` and `./input` subpaths.
-- `renderer`: React browser application. It implements the SDK transport,
+- `apps/renderer`: React browser application. It implements the SDK transport,
   binds media to DOM elements, provides UI, and must not reintroduce mock node
   or media data.
 - `sdk/rust`: High-level native SDK exposed as the `nictus` crate. Crate-level
@@ -162,7 +162,7 @@ Important build details:
 
 ## Configuration Sources
 
-- `bin/node/node.toml` is the source of truth for advertised resolutions in
+- `apps/node/node.toml` is the source of truth for advertised resolutions in
   `[capture].resolutions` and frame rates in `[capture].frame-rates`.
 - The node deduplicates these values and registers them as capabilities. The
   router validates sessions against those capabilities. The renderer must use

@@ -29,7 +29,8 @@ const clean = args.has("--clean");
 const webRtcProfile = "Release";
 
 const distRoot = path.join(root, "dist");
-const rendererDir = path.join(root, "renderer");
+const appsDir = path.join(root, "apps");
+const rendererDir = path.join(appsDir, "renderer");
 const streamingDir = path.join(root, "crates", "streaming");
 const streamingCxxDir = path.join(streamingDir, "cxx");
 const streamingBuildDir = path.join(streamingCxxDir, "build");
@@ -527,7 +528,7 @@ async function stageDistribution(hasNode) {
         );
 
         await copyFile(
-            path.join(root, "bin", "node", "node.toml"),
+            path.join(appsDir, "node", "node.toml"),
             path.join(nodeOutput, "node.toml"),
         );
     }
