@@ -8,6 +8,8 @@
 #include "api/audio_codecs/builtin_audio_decoder_factory.h"
 #include "api/audio_codecs/builtin_audio_encoder_factory.h"
 #include "api/create_peerconnection_factory.h"
+#include "api/field_trials_view.h"
+#include "api/transport/bitrate_settings.h"
 #include "rtc_base/ssl_adapter.h"
 #if defined(WEBRTC_WIN)
 #include "rtc_base/win32_socket_init.h"
@@ -25,9 +27,75 @@
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 
 namespace
 {
+class FieldTrialsConfig final : public webrtc::FieldTrialsView
+{
+  public:
+    explicit FieldTrialsConfig(absl::string_view value)
+    {
+        valid_ = Parse(value);
+    }
+
+    bool valid() const
+    {
+        return valid_;
+    }
+
+    std::string Lookup(absl::string_view key) const override
+    {
+        auto value = values_.find(std::string(key));
+        return value == values_.end() ? std::string() : value->second;
+    }
+
+    std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override
+    {
+        return std::make_unique<FieldTrialsConfig>(*this);
+    }
+
+  private:
+    static absl::string_view Next(absl::string_view &value)
+    {
+        auto separator = value.find('/');
+        if (separator == absl::string_view::npos)
+        {
+            return {};
+        }
+
+        auto result = value.substr(0, separator);
+        value.remove_prefix(separator + 1);
+
+        return result;
+    }
+
+    bool Parse(absl::string_view value)
+    {
+        while (!value.empty())
+        {
+            auto key = Next(value);
+            auto trial_value = Next(value);
+            if (key.empty() || trial_value.empty())
+            {
+                return false;
+            }
+
+            auto [entry, inserted] = values_.emplace(key, trial_value);
+            if (!inserted && entry->second != trial_value)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    bool valid_ = false;
+    std::unordered_map<std::string, std::string> values_;
+};
+
 std::mutex ssl_mutex;
 bool ssl_initialized = false;
 bool ssl_shutdown = false;
@@ -215,6 +283,36 @@ bool rtc_set_video_track_sender_params(void *peer,
         });
 }
 
+bool rtc_set_peer_connection_bitrate(void *peer, RTCBitrateSettings settings)
+{
+    auto *rtc = rtc_peer_connection(peer);
+    if (!rtc || !rtc->resources || !rtc->resources->pc || !rtc->resources->threads)
+    {
+        return false;
+    }
+
+    webrtc::BitrateSettings bitrate;
+    if (settings.min_bitrate_bps >= 0)
+    {
+        bitrate.min_bitrate_bps = settings.min_bitrate_bps;
+    }
+    if (settings.start_bitrate_bps >= 0)
+    {
+        bitrate.start_bitrate_bps = settings.start_bitrate_bps;
+    }
+    if (settings.max_bitrate_bps >= 0)
+    {
+        bitrate.max_bitrate_bps = settings.max_bitrate_bps;
+    }
+
+    auto resources = rtc->resources;
+    return resources->threads->signaling_thread->BlockingCall(
+        [pc = resources->pc, bitrate]()
+        {
+            return pc->SetBitrate(bitrate).ok();
+        });
+}
+
 void *rtc_create_peer_connection_with_codecs(const RTCPeerConnectionConfigure *c_config,
                                              const RTCVideoCodecImplementation *codecs,
                                              const RTCObserver *observer)
@@ -223,6 +321,19 @@ void *rtc_create_peer_connection_with_codecs(const RTCPeerConnectionConfigure *c
     {
         destroy_codec_implementations(codecs);
         return nullptr;
+    }
+
+    std::unique_ptr<webrtc::FieldTrialsView> field_trials;
+    if (c_config && c_config->field_trials)
+    {
+        auto parsed = std::make_unique<FieldTrialsConfig>(c_config->field_trials);
+        if (!parsed->valid())
+        {
+            destroy_codec_implementations(codecs);
+            return nullptr;
+        }
+
+        field_trials = std::move(parsed);
     }
 
     std::unique_ptr<webrtc::VideoEncoderFactory> video_encoder_factory =
@@ -250,7 +361,9 @@ void *rtc_create_peer_connection_with_codecs(const RTCPeerConnectionConfigure *c
                                                                std::move(video_encoder_factory),
                                                                std::move(video_decoder_factory),
                                                                nullptr,
-                                                               nullptr);
+                                                               nullptr,
+                                                               nullptr,
+                                                               std::move(field_trials));
     if (!resources.pc_factory)
     {
         destroy_peer_connection(rtc);

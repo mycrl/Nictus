@@ -16,8 +16,13 @@ import {
     type VideoResolution,
     type VideoSettings,
 } from "@nictus/gateway";
+import type { AdaptiveJitterBufferOptions } from "./adaptive-jitter-buffer.js";
 import { InputController, type InputControllerOptions, type MouseMode } from "./input.js";
-import { StreamingSession, type StreamStats, type StreamingRtcConfiguration } from "./session.js";
+import {
+    StreamingSession,
+    type StreamStats,
+    type StreamingRtcConfiguration,
+} from "./session.js";
 
 export { Gateway };
 export type {
@@ -37,7 +42,11 @@ export type {
     VideoResolution,
     VideoSettings,
 };
-export type { StreamStats, StreamingRtcConfiguration } from "./session.js";
+export type {
+    StreamStats,
+    StreamingRtcConfiguration,
+} from "./session.js";
+export type { AdaptiveJitterBufferOptions } from "./adaptive-jitter-buffer.js";
 
 /** Codec selected for one inbound video stream. */
 export type StreamCodec = "h264" | "av1";
@@ -77,6 +86,8 @@ export type StreamingInputOptions = Omit<InputControllerOptions, "element" | "se
 export interface StreamingConnectionOptions {
     /** Additional peer-connection options. ICE servers always come from the gateway. */
     rtcConfiguration?: StreamingRtcConfiguration;
+    /** Adaptive jitter-buffer behavior for inbound audio and video. */
+    adaptiveJitterBuffer?: AdaptiveJitterBufferOptions;
     /** Keyboard and pointer behavior used when input is attached. */
     input?: StreamingInputOptions;
 }
@@ -203,6 +214,7 @@ class MediaConnection extends EventTarget implements StreamingConnection {
             },
             {
                 rtcConfiguration: options.rtcConfiguration,
+                adaptiveJitterBuffer: options.adaptiveJitterBuffer,
             },
         );
 

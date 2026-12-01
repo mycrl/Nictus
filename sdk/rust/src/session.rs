@@ -28,7 +28,7 @@ use parking_lot::Mutex;
 use streaming::{
     channel::{RTCDataChannel, Sink, SinkListener},
     codec::{VideoCodec as EncoderImplementation, VideoCodecConfig, VideoCodecType},
-    connection::{RTCConfigurationBuilder, RTCPeerConnection},
+    connection::{RTCBitrateSettings, RTCConfigurationBuilder, RTCFieldTrials, RTCPeerConnection},
     cxx::PeerConnectionState,
     description::RTCIceCandidate,
     observer::RTCPeerConnectionObserver,
@@ -130,6 +130,14 @@ pub struct MediaSessionConfig {
     pub audio: Option<AudioCaptureOptions>,
     /// Number of ICE candidates gathered before a local description is set.
     pub ice_candidate_pool_size: u8,
+    /// Pacer burst interval in milliseconds.
+    ///
+    /// `None` or `Some(0)` keeps WebRTC's default.
+    pub pacer_burst_interval_ms: Option<u32>,
+    /// Optional WebRTC field trials applied when creating the peer connection.
+    pub field_trials: Option<RTCFieldTrials>,
+    /// Optional send-side bandwidth constraints.
+    pub bitrate_settings: Option<RTCBitrateSettings>,
     /// Exact encoder implementation, or automatic selection when `None`.
     pub encoder_implementation: Option<EncoderImplementation>,
     /// Whether Windows Graphics Capture includes the cursor.
@@ -147,6 +155,9 @@ impl MediaSessionConfig {
             monitor,
             audio: None,
             ice_candidate_pool_size: 4,
+            pacer_burst_interval_ms: None,
+            field_trials: None,
+            bitrate_settings: None,
             encoder_implementation: None,
             cursor: true,
             draw_border: false,
@@ -745,6 +756,9 @@ where
         .map(Arc::new);
 
     let ice_candidate_pool_size = config.ice_candidate_pool_size;
+    let pacer_burst_interval_ms = config.pacer_burst_interval_ms;
+    let field_trials = config.field_trials.clone();
+    let bitrate_settings = config.bitrate_settings;
     let encoder_implementation = config.encoder_implementation;
     let media_active = Arc::new(AtomicBool::new(false));
     let capture = MediaSessionCaptureController::new(MediaSessionCaptureStartup {
@@ -762,7 +776,7 @@ where
         media_active,
     };
 
-    let rtc = RTCConfigurationBuilder::default()
+    let mut rtc_configuration = RTCConfigurationBuilder::default()
         .set_ice_servers(
             session
                 .ice_servers
@@ -772,8 +786,12 @@ where
                 .collect(),
         )
         .set_ice_candidate_pool_size(ice_candidate_pool_size)
-        .build();
+        .set_pacer_burst_interval_ms(pacer_burst_interval_ms);
+    if let Some(field_trials) = field_trials {
+        rtc_configuration = rtc_configuration.set_field_trials(field_trials);
+    }
 
+    let rtc = rtc_configuration.build();
     let peer = RTCPeerConnection::new(
         &rtc,
         VideoCodecConfig {
@@ -783,6 +801,12 @@ where
         },
         observer,
     )?;
+
+    if let Some(settings) = bitrate_settings
+        && !peer.set_bitrate(settings)
+    {
+        return Err(streaming::connection::RTCError::SetBitrateFailed.into());
+    }
 
     if let Some(audio_track) = &audio_track {
         peer.add_track(audio_track.as_ref().clone(), "stream")

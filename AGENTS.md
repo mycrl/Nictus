@@ -112,11 +112,11 @@ Common checks and builds:
 
 ```powershell
 # Fast Rust and C++ compile check for the host.
-cargo build -p nictus-host
+cargo build -p nictus-node
 
 # Strict scoped validation.
 cargo clippy -p nictus-hal -p nictus-codec -p nictus-capture `
-  -p nictus-streaming -p nictus-host --all-targets -- -D warnings
+  -p nictus-streaming -p nictus-node --all-targets -- -D warnings
 
 # Skip wasm and React when browser sources did not change.
 node build.js build --skip-browser
@@ -465,7 +465,7 @@ For every video-path change, verify:
 
 ```powershell
 cargo clippy -p nictus-hal -p nictus-codec -p nictus-capture -p nictus-streaming `
-  -p nictus-host --all-targets -- -D warnings
+  -p nictus-node --all-targets -- -D warnings
 ```
 
 - Do not proactively run behavioral or runtime validation. This includes

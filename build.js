@@ -99,7 +99,7 @@ async function build() {
         await phase("Rust node and router", async () => {
             const packages = ["-p", "nictus-router"];
             if (buildHost) {
-                packages.push("-p", "nictus-host");
+                packages.push("-p", "nictus-node");
             }
 
             run(cargoExecutable(), ["build", "--profile", cargoProfile, ...packages], {
@@ -136,16 +136,9 @@ async function buildGatewayWasm() {
         cargoProfile,
         "nictus_gateway.wasm",
     );
+
     await mkdir(gatewayWasmOutput, { recursive: true });
-    run(bindgen, [
-        "--target",
-        "web",
-        "--out-dir",
-        gatewayWasmOutput,
-        "--out-name",
-        "index",
-        wasm,
-    ]);
+    run(bindgen, ["--target", "web", "--out-dir", gatewayWasmOutput, "--out-name", "index", wasm]);
 }
 
 async function setupStreamingDependencies() {
@@ -527,10 +520,7 @@ async function stageDistribution(hasNode) {
             path.join(nodeOutput, executableName("node")),
         );
 
-        await copyFile(
-            path.join(appsDir, "node", "node.toml"),
-            path.join(nodeOutput, "node.toml"),
-        );
+        await copyFile(path.join(appsDir, "node", "node.toml"), path.join(nodeOutput, "node.toml"));
     }
 
     await copyFile(

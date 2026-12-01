@@ -1,6 +1,6 @@
 use std::{
     ffi::{CString, NulError, c_char, c_void},
-    ptr,
+    fmt, ptr,
     sync::Arc,
 };
 
@@ -23,6 +23,8 @@ use crate::{
 pub enum RTCError {
     /// The native peer connection constructor returned null.
     CreateRTCFailed,
+    /// WebRTC rejected the requested send-side bitrate constraints.
+    SetBitrateFailed,
     /// No Rust encoder backend is available for the selected codec.
     CodecUnavailable(VideoCodecId),
     /// Data channel creation failed or returned a null channel.
@@ -116,6 +118,159 @@ impl RTCIceServerBuilder {
     }
 }
 
+/// One custom WebRTC field trial.
+///
+/// `name` and `value` must be non-empty and must not contain `/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RTCFieldTrial {
+    /// Field trial name, for example `WebRTC-Experiment`.
+    pub name: String,
+    /// Field trial value or parameter group.
+    pub value: String,
+}
+
+/// Playout-delay RTP field trial values in milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RTCPlayoutDelayFieldTrial {
+    /// Minimum requested playout delay.
+    pub min_ms: u32,
+    /// Maximum requested playout delay.
+    pub max_ms: u32,
+}
+
+/// Structured WebRTC field trials.
+///
+/// This type formats its fields into WebRTC's
+/// `Name/Value/Name/Value/` representation only at the native boundary.
+/// Unknown or version-specific options can be supplied through
+/// [`Self::custom`].
+///
+/// # Examples
+///
+/// ```
+/// use nictus_streaming::connection::{
+///     RTCFieldTrials,
+///     RTCPlayoutDelayFieldTrial,
+/// };
+///
+/// let trials = RTCFieldTrials {
+///     force_send_playout_delay: Some(RTCPlayoutDelayFieldTrial {
+///         min_ms: 0,
+///         max_ms: 0,
+///     }),
+///     pacer_fast_retransmissions: Some(true),
+///     ..RTCFieldTrials::default()
+/// };
+/// assert_eq!(
+///     trials.to_string(),
+///     "WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/\
+///      WebRTC-Pacer-FastRetransmissions/Enabled/"
+/// );
+/// ```
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RTCFieldTrials {
+    /// Forces the sender playout-delay RTP header extension.
+    pub force_send_playout_delay: Option<RTCPlayoutDelayFieldTrial>,
+    /// Congestion-window queue limit in milliseconds.
+    pub congestion_window_queue_size_ms: Option<u32>,
+    /// Minimum bitrate used when congestion-window pushback begins.
+    pub congestion_window_min_bitrate_bps: Option<u32>,
+    /// Whether congestion-window pushback is limited to frame dropping.
+    pub congestion_window_drop_frame: Option<bool>,
+    /// Video pacer rate relative to the bandwidth estimate.
+    pub pacing_factor: Option<f64>,
+    /// Enables probing while the sender is application limited.
+    pub alr_probing: Option<bool>,
+    /// Controls draining of old packets when the pacer queue exceeds its limit.
+    pub pacer_drain_queue: Option<bool>,
+    /// Sends retransmissions outside normal pacer serialization.
+    pub pacer_fast_retransmissions: Option<bool>,
+    /// Enables faster recovery probing after a bandwidth drop.
+    pub bwe_rapid_recovery_experiment: Option<bool>,
+    /// Additional version-specific trials.
+    pub custom: Vec<RTCFieldTrial>,
+}
+
+impl fmt::Display for RTCFieldTrials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(delay) = self.force_send_playout_delay {
+            write!(
+                formatter,
+                "WebRTC-ForceSendPlayoutDelay/min_ms:{},max_ms:{}/",
+                delay.min_ms, delay.max_ms
+            )?;
+        }
+
+        let mut congestion_window = Vec::new();
+        if let Some(queue_size_ms) = self.congestion_window_queue_size_ms {
+            congestion_window.push(format!("QueueSize:{queue_size_ms}"));
+        }
+
+        if let Some(min_bitrate_bps) = self.congestion_window_min_bitrate_bps {
+            congestion_window.push(format!("MinBitrate:{min_bitrate_bps}"));
+        }
+
+        if let Some(drop_frame) = self.congestion_window_drop_frame {
+            congestion_window.push(format!("DropFrame:{drop_frame}"));
+        }
+
+        if !congestion_window.is_empty() {
+            write!(
+                formatter,
+                "WebRTC-CongestionWindow/{}/",
+                congestion_window.join(",")
+            )?;
+        }
+
+        let mut video_rate_control = Vec::new();
+        if let Some(pacing_factor) = self.pacing_factor {
+            video_rate_control.push(format!("pacing_factor:{pacing_factor}"));
+        }
+
+        if let Some(alr_probing) = self.alr_probing {
+            video_rate_control.push(format!("alr_probing:{alr_probing}"));
+        }
+
+        if !video_rate_control.is_empty() {
+            write!(
+                formatter,
+                "WebRTC-VideoRateControl/{}/",
+                video_rate_control.join(",")
+            )?;
+        }
+
+        if let Some(value) = self.pacer_drain_queue {
+            write!(
+                formatter,
+                "WebRTC-Pacer-DrainQueue/{}/",
+                if value { "Enabled" } else { "Disabled" }
+            )?;
+        }
+
+        if let Some(value) = self.pacer_fast_retransmissions {
+            write!(
+                formatter,
+                "WebRTC-Pacer-FastRetransmissions/{}/",
+                if value { "Enabled" } else { "Disabled" }
+            )?;
+        }
+
+        if let Some(value) = self.bwe_rapid_recovery_experiment {
+            write!(
+                formatter,
+                "WebRTC-BweRapidRecoveryExperiment/{}/",
+                if value { "Enabled" } else { "Disabled" }
+            )?;
+        }
+
+        for trial in &self.custom {
+            write!(formatter, "{}/{}/", trial.name, trial.value)?;
+        }
+
+        Ok(())
+    }
+}
+
 /// Configuration passed to [`RTCPeerConnection::new`].
 ///
 /// [`RTCConfiguration::default`] uses librtc's bundle, ICE, and RTCP policies
@@ -145,6 +300,8 @@ pub struct RTCConfiguration {
     rtcp_mux_policy: RtcpMuxPolicy,
     ice_servers: Vec<RTCIceServer>,
     ice_candidate_pool_size: u8,
+    pacer_burst_interval_ms: Option<u32>,
+    field_trials: Option<RTCFieldTrials>,
 }
 
 impl Default for RTCConfiguration {
@@ -156,6 +313,8 @@ impl Default for RTCConfiguration {
             rtcp_mux_policy: RtcpMuxPolicy::RtcpMuxPolicyDefault,
             ice_servers: Vec::new(),
             ice_candidate_pool_size: 0,
+            pacer_burst_interval_ms: None,
+            field_trials: None,
         }
     }
 }
@@ -226,10 +385,42 @@ impl RTCConfigurationBuilder {
         self
     }
 
+    /// Sets the pacer burst interval in milliseconds.
+    ///
+    /// `None` keeps WebRTC's default, and `Some(0)` is treated the same way.
+    /// Lower positive values reduce packet microbursts while increasing
+    /// scheduling granularity.
+    pub fn set_pacer_burst_interval_ms(mut self, pacer_burst_interval_ms: Option<u32>) -> Self {
+        self.0.pacer_burst_interval_ms = pacer_burst_interval_ms;
+        self
+    }
+
+    /// Sets WebRTC field trials used by the peer-connection factory.
+    ///
+    /// The value is formatted only when the native peer connection is created.
+    pub fn set_field_trials(mut self, field_trials: RTCFieldTrials) -> Self {
+        self.0.field_trials = Some(field_trials);
+        self
+    }
+
     /// Returns the configuration.
     pub fn build(self) -> RTCConfiguration {
         self.0
     }
+}
+
+/// Send-side bandwidth constraints.
+///
+/// Unset fields keep WebRTC's current constraint. The start rate is also used
+/// as the initial encoder rate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RTCBitrateSettings {
+    /// Minimum transport bitrate in bits per second.
+    pub min_bitrate_bps: Option<u32>,
+    /// Initial estimator and encoder bitrate in bits per second.
+    pub start_bitrate_bps: Option<u32>,
+    /// Maximum transport bitrate in bits per second.
+    pub max_bitrate_bps: Option<u32>,
 }
 
 fn optional_cstring_as_ptr(cstring: Option<&CString>) -> *const c_char {
@@ -257,6 +448,39 @@ impl RTCPeerConnection {
     /// not free it or use it after that.
     pub fn as_ptr(&self) -> *const c_void {
         self.raw
+    }
+
+    /// Updates WebRTC's send-side bandwidth constraints.
+    ///
+    /// The start rate is both an initial bandwidth-estimator prior and the
+    /// initial encoder rate. Returns `false` when the connection is closed or
+    /// WebRTC rejects the constraints.
+    pub fn set_bitrate(&self, settings: RTCBitrateSettings) -> bool {
+        let values = [
+            settings.min_bitrate_bps,
+            settings.start_bitrate_bps,
+            settings.max_bitrate_bps,
+        ];
+        if values
+            .into_iter()
+            .flatten()
+            .any(|value| i32::try_from(value).is_err())
+        {
+            return false;
+        }
+
+        let convert = |value: Option<u32>| value.map(|value| value as i32).unwrap_or(-1);
+
+        unsafe {
+            crate::cxx::rtc_set_peer_connection_bitrate(
+                self.as_ptr().cast_mut(),
+                crate::cxx::RTCBitrateSettings {
+                    min_bitrate_bps: convert(settings.min_bitrate_bps),
+                    start_bitrate_bps: convert(settings.start_bitrate_bps),
+                    max_bitrate_bps: convert(settings.max_bitrate_bps),
+                },
+            )
+        }
     }
 
     pub(crate) fn tracks(&self) -> &Mutex<Vec<Arc<dyn TrackOwner>>> {
@@ -351,6 +575,13 @@ impl RTCPeerConnection {
                 },
             )
             .collect::<Vec<_>>();
+        let field_trials = config
+            .field_trials
+            .as_ref()
+            .map(ToString::to_string)
+            .map(CString::new)
+            .transpose()
+            .map_err(RTCError::NulError)?;
 
         let config = crate::cxx::RTCPeerConnectionConfigure {
             bundle_policy: config.bundle_policy,
@@ -360,6 +591,11 @@ impl RTCPeerConnection {
             ice_servers_size: raw_ice_servers.len() as i32,
             ice_candidate_pool_size: config.ice_candidate_pool_size as i32,
             peer_identity: optional_cstring_as_ptr(config.peer_identity.as_ref()),
+            pacer_burst_interval_ms: config
+                .pacer_burst_interval_ms
+                .filter(|interval| *interval > 0)
+                .unwrap_or(0),
+            field_trials: optional_cstring_as_ptr(field_trials.as_ref()),
         };
 
         let codecs = crate::cxx::RTCVideoCodecImplementation {

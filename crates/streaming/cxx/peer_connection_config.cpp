@@ -6,6 +6,7 @@
 //
 
 #include "peer_connection_config.h"
+#include "api/units/time_delta.h"
 #include <string>
 #include <vector>
 
@@ -74,6 +75,11 @@ webrtc::PeerConnectionInterface::RTCConfiguration c_peer_connection_config_into_
     if (raw->ice_candidate_pool_size)
     {
         config.ice_candidate_pool_size = raw->ice_candidate_pool_size;
+    }
+
+    if (raw->pacer_burst_interval_ms > 0)
+    {
+        config.pacer_burst_interval = webrtc::TimeDelta::Millis(raw->pacer_burst_interval_ms);
     }
 
     if (raw->ice_transport_policy)

@@ -27,7 +27,7 @@
 #endif
 
 // ABI version reported by rtc_get_abi_version.
-#define LIBRTC_ABI_VERSION 16
+#define LIBRTC_ABI_VERSION 17
 
 #ifdef __cplusplus
 extern "C"
@@ -317,7 +317,37 @@ extern "C"
          * when the local description is applied.
          */
         int ice_candidate_pool_size;
+
+        /**
+         * Pacer burst interval in milliseconds. Zero keeps WebRTC's default.
+         *
+         * The pacer may send up to approximately one interval of media in a
+         * burst. Shorter intervals reduce microbursts at the cost of finer
+         * packet scheduling.
+         */
+        uint32_t pacer_burst_interval_ms;
+
+        /**
+         * Optional NUL-terminated WebRTC field trials string.
+         *
+         * The string is copied while rtc_create_peer_connection is executing.
+         * Invalid field trials cause peer-connection creation to fail.
+         */
+        const char *field_trials;
     } RTCPeerConnectionConfigure;
+
+    /**
+     * Send-side bandwidth constraints.
+     *
+     * A negative value leaves that constraint unchanged. Values are bits per
+     * second.
+     */
+    typedef struct
+    {
+        int32_t min_bitrate_bps;
+        int32_t start_bitrate_bps;
+        int32_t max_bitrate_bps;
+    } RTCBitrateSettings;
 
     /**
      * Aggregate peer-connection state: new, connecting, connected,
@@ -1467,6 +1497,15 @@ extern "C"
                                                       uint32_t min_bitrate_bps,
                                                       uint32_t max_bitrate_bps,
                                                       double max_framerate);
+
+    /**
+     * Updates WebRTC's send-side bandwidth constraints.
+     *
+     * The start rate is both an initial bandwidth-estimator prior and the
+     * initial encoder rate. Returns false when the connection is closed or
+     * WebRTC rejects the constraints.
+     */
+    LIBRTC_API bool rtc_set_peer_connection_bitrate(void *rtc, RTCBitrateSettings settings);
 
     /**
      * Releases the native sender for teardown.
