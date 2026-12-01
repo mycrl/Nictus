@@ -15,16 +15,21 @@ use std::sync::{
 
 #[cfg(feature = "media")]
 pub use capture;
+
 #[cfg(feature = "media")]
 pub use codec;
-pub use gateway;
+
 #[cfg(feature = "media")]
 pub use input;
+
 #[cfg(feature = "media")]
 pub use interop;
-pub use protorpc;
+
 #[cfg(feature = "media")]
 pub use streaming;
+
+pub use gateway;
+pub use protorpc;
 
 #[cfg(feature = "media")]
 static INITIALIZED: LazyLock<AtomicBool> = LazyLock::new(|| AtomicBool::new(false));
