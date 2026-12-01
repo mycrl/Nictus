@@ -400,7 +400,7 @@ impl EncoderContext {
             context.rc_max_rate = i64::from(options.max_bitrate);
             context.rc_min_rate = i64::from(options.min_bitrate);
             context.gop_size = i32::from(options.fps) * 2;
-            context.rc_buffer_size = (options.bitrate / 2).min(i32::MAX as u32) as i32;
+            context.rc_buffer_size = (options.bitrate / 8).min(i32::MAX as u32) as i32;
 
             if let Some(hardware) = &this.hardware {
                 context.thread_count = 1;
@@ -891,7 +891,6 @@ impl VideoEncoder {
             context.rc_min_rate = context.rc_min_rate.min(context.bit_rate);
             context.framerate = av_make_q(i32::from(self.options.fps), 1);
             context.gop_size = i32::from(self.options.fps) * 2;
-            context.rc_buffer_size = (bitrate / 2).min(i32::MAX as u32) as i32;
         }
 
         Ok(())

@@ -343,7 +343,7 @@ impl Drop for MediaSession {
 struct MediaSessionObserver {
     signaling: Arc<dyn MediaSessionSignaling>,
     input: Option<Arc<Mutex<MediaSessionInputChannels>>>,
-    capture: MediaSessionCaptureStarter,
+    media_active: Arc<AtomicBool>,
 }
 
 struct MediaSessionCaptureStartup {
@@ -352,57 +352,33 @@ struct MediaSessionCaptureStartup {
     video_track: Arc<MediaStreamTrack<VideoTrack>>,
     audio_track: Option<Arc<MediaStreamTrack<AudioTrack>>>,
     signaling: Arc<dyn MediaSessionSignaling>,
-}
-
-#[derive(Clone, Copy)]
-enum MediaSessionCaptureCommand {
-    Start,
-    Stop,
-}
-
-#[derive(Clone)]
-struct MediaSessionCaptureStarter(Sender<MediaSessionCaptureCommand>);
-
-impl MediaSessionCaptureStarter {
-    fn start(&self) {
-        let _ = self.0.send(MediaSessionCaptureCommand::Start);
-    }
+    media_active: Arc<AtomicBool>,
 }
 
 struct MediaSessionCaptureController {
-    starter: MediaSessionCaptureStarter,
+    stop: Sender<()>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl MediaSessionCaptureController {
     fn new(startup: MediaSessionCaptureStartup) -> Result<Self> {
-        let (sender, receiver) = channel();
+        let (stop, receiver) = channel();
         let worker = std::thread::Builder::new()
             .name("nictus-capture".to_owned())
             .spawn(move || Self::run(receiver, startup))
             .map_err(MediaSessionError::CaptureWorker)?;
 
         Ok(Self {
-            starter: MediaSessionCaptureStarter(sender),
+            stop,
             worker: Some(worker),
         })
     }
 
-    fn starter(&self) -> MediaSessionCaptureStarter {
-        self.starter.clone()
-    }
-
-    fn run(
-        receiver: std::sync::mpsc::Receiver<MediaSessionCaptureCommand>,
-        startup: MediaSessionCaptureStartup,
-    ) {
-        if !matches!(receiver.recv(), Ok(MediaSessionCaptureCommand::Start)) {
-            return;
-        }
-
+    fn run(receiver: std::sync::mpsc::Receiver<()>, startup: MediaSessionCaptureStartup) {
         let audio_capture = match start_audio_capture(
             startup.config.audio.as_ref(),
             startup.audio_track.as_ref(),
+            startup.media_active.clone(),
         ) {
             Ok(capture) => capture,
             Err(error) => {
@@ -417,6 +393,7 @@ impl MediaSessionCaptureController {
             &startup.video,
             startup.video_track,
             &startup.signaling,
+            startup.media_active,
         ) {
             Ok(capture) => capture,
             Err(error) => {
@@ -426,17 +403,18 @@ impl MediaSessionCaptureController {
             }
         };
         let _captures = (audio_capture, screen_capture);
+        tracing::info!(
+            target: "nictus",
+            "media capture warmed before WebRTC connected"
+        );
 
-        while !matches!(
-            receiver.recv(),
-            Ok(MediaSessionCaptureCommand::Stop) | Err(std::sync::mpsc::RecvError)
-        ) {}
+        let _ = receiver.recv();
     }
 }
 
 impl Drop for MediaSessionCaptureController {
     fn drop(&mut self) {
-        let _ = self.starter.0.send(MediaSessionCaptureCommand::Stop);
+        let _ = self.stop.send(());
 
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -447,10 +425,10 @@ impl Drop for MediaSessionCaptureController {
 impl RTCPeerConnectionObserver for MediaSessionObserver {
     fn on_connection_change(&self, state: PeerConnectionState) {
         self.signaling.on_state_change(state.into());
-
-        if state == PeerConnectionState::PeerConnectionStateConnected {
-            self.capture.start();
-        }
+        self.media_active.store(
+            state == PeerConnectionState::PeerConnectionStateConnected,
+            Ordering::Release,
+        );
     }
 
     fn on_ice_candidate(&self, candidate: RTCIceCandidate) {
@@ -549,10 +527,15 @@ impl Sink for MediaSessionInputSink {
 
 struct MediaSessionAudioSink {
     track: Arc<MediaStreamTrack<AudioTrack>>,
+    media_active: Arc<AtomicBool>,
 }
 
 impl AudioSink for MediaSessionAudioSink {
     fn on_audio(&self, frame: &CapturedAudioFrame<'_>) {
+        if !self.media_active.load(Ordering::Acquire) {
+            return;
+        }
+
         self.track.add_frame(&AudioFrame {
             frames: frame.frames() as usize,
             channels: usize::from(frame.channels()),
@@ -568,6 +551,7 @@ struct MediaSessionVideoSink {
     origin_us: Mutex<Option<i64>>,
     failed: AtomicBool,
     signaling: Arc<dyn MediaSessionSignaling>,
+    media_active: Arc<AtomicBool>,
 }
 
 impl MediaSessionVideoSink {
@@ -581,6 +565,10 @@ impl MediaSessionVideoSink {
 
 impl FrameSink for MediaSessionVideoSink {
     fn on_frame(&self, frame: &CapturedFrame) {
+        if !self.media_active.load(Ordering::Acquire) {
+            return;
+        }
+
         let Some(texture) = frame.texture_arc() else {
             self.fail("capture produced a frame without a retained D3D11 texture");
 
@@ -618,6 +606,7 @@ impl FrameSink for MediaSessionVideoSink {
 fn start_audio_capture(
     config: Option<&AudioCaptureOptions>,
     track: Option<&Arc<MediaStreamTrack<AudioTrack>>>,
+    media_active: Arc<AtomicBool>,
 ) -> Result<Option<AudioCapture>> {
     let (Some(config), Some(track)) = (config, track) else {
         return Ok(None);
@@ -627,6 +616,7 @@ fn start_audio_capture(
         config.clone(),
         MediaSessionAudioSink {
             track: track.clone(),
+            media_active,
         },
     )?;
 
@@ -641,6 +631,7 @@ fn start_screen_capture(
     video: &gateway::VideoSettings,
     track: Arc<MediaStreamTrack<VideoTrack>>,
     signaling: &Arc<dyn MediaSessionSignaling>,
+    media_active: Arc<AtomicBool>,
 ) -> Result<Capture> {
     let mut capture = Capture::new_with_options(
         monitor.id,
@@ -649,6 +640,7 @@ fn start_screen_capture(
             origin_us: Mutex::new(None),
             failed: AtomicBool::new(false),
             signaling: signaling.clone(),
+            media_active,
         },
         CaptureOptions {
             output_fps: f64::from(video.fps),
@@ -671,10 +663,12 @@ fn start_screen_capture(
 
 /// Creates and starts one capture-backed media session.
 ///
-/// Capture starts once WebRTC reports the peer connection as connected. Signals
-/// received from the gateway session input are passed to
-/// [`MediaSession::on_signal`]. Signals produced while handling them are
-/// delivered through [`MediaSessionSignaling::on_signal`].
+/// Capture starts while this future runs so device and conversion resources are
+/// warm before negotiation completes. Captured audio and video are discarded
+/// until WebRTC reports the peer connection as connected. Signals received from
+/// the gateway session input are passed to [`MediaSession::on_signal`]. Signals
+/// produced while handling them are delivered through
+/// [`MediaSessionSignaling::on_signal`].
 ///
 /// The application must call [`crate::initialize`] before this function.
 ///
@@ -735,6 +729,7 @@ where
         .transpose()?
         .map(Arc::new);
     let ice_candidate_pool_size = config.ice_candidate_pool_size;
+    let media_active = Arc::new(AtomicBool::new(false));
 
     let capture = MediaSessionCaptureController::new(MediaSessionCaptureStartup {
         video: session.settings.clone(),
@@ -742,11 +737,12 @@ where
         video_track: video_track.clone(),
         audio_track: audio_track.clone(),
         signaling: signaling.clone(),
+        media_active: media_active.clone(),
     })?;
     let observer = MediaSessionObserver {
         signaling: signaling.clone(),
         input: input.clone(),
-        capture: capture.starter(),
+        media_active,
     };
     let rtc = RTCConfigurationBuilder::default()
         .set_ice_servers(

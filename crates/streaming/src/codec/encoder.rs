@@ -118,7 +118,7 @@ impl IVideoEncoder for INictusVideoEncoder {
             implementation_name: format!("ffmpeg-{}", self.codec.codec_name()),
             is_hardware_accelerated: hardware,
             supports_native_handle: hardware,
-            has_trusted_rate_controller: true,
+            has_trusted_rate_controller: false,
             requested_resolution_alignment: 2,
         }
     }
@@ -140,8 +140,9 @@ impl IVideoEncoder for INictusVideoEncoder {
             )));
         }
 
+        let encoder = self.create_backend(settings)?;
         self.settings = Some(settings);
-        self.encoder = None;
+        self.encoder = Some(encoder);
         self.pending_metadata.clear();
         self.last_metadata = None;
 
@@ -149,7 +150,13 @@ impl IVideoEncoder for INictusVideoEncoder {
     }
 
     fn encode(&mut self, mut frame: VideoFrame, types: &[VideoFrameType]) -> Result<()> {
-        let settings = self.settings.ok_or_else(|| {
+        if self.settings.is_none() {
+            return Err(anyhow!(IBridgeError::InvalidArgument(
+                "encoder must be initialized before encoding"
+            )));
+        }
+
+        let encoder = self.encoder.as_mut().ok_or_else(|| {
             anyhow!(IBridgeError::InvalidArgument(
                 "encoder must be initialized before encoding"
             ))
@@ -166,16 +173,8 @@ impl IVideoEncoder for INictusVideoEncoder {
             capture_timestamp_us: frame.timestamp_us.min(i64::MAX as u64) as i64,
         };
 
-        if self.encoder.is_none() {
-            self.encoder = Some(self.create_backend(settings)?);
-        }
-
         let pts = (u128::from(frame.timestamp_us) * 90 / 1000).min(i64::MAX as u128) as i64;
-        let _ = self
-            .encoder
-            .as_mut()
-            .expect("encoder was initialized")
-            .encode(frame)?;
+        let _ = encoder.encode(frame)?;
 
         self.pending_metadata.insert(pts, metadata);
         self.last_metadata = Some(metadata);
