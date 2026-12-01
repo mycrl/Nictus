@@ -26,12 +26,16 @@ class WebSocketGatewayTransport implements GatewayObserver {
         this.closedPromise = new Promise((resolve) => {
             this.resolveClosed = resolve;
         });
+
         this.socket = new WebSocket(url);
         this.socket.binaryType = "arraybuffer";
         this.socket.addEventListener("open", () => this.flush());
         this.socket.addEventListener("message", (event) => this.handleMessage(event));
         this.socket.addEventListener("error", () => this.socket.close());
-        this.socket.addEventListener("close", () => this.handleClose());
+        this.socket.addEventListener("close", () => {
+            this.stopped = true;
+            this.finish();
+        });
     }
 
     public get closed(): Promise<void> {
@@ -96,11 +100,6 @@ class WebSocketGatewayTransport implements GatewayObserver {
         for (const handler of this.messageHandlers) {
             handler(message);
         }
-    }
-
-    private handleClose(): void {
-        this.stopped = true;
-        this.finish();
     }
 
     private finish(): void {
@@ -214,7 +213,12 @@ class GatewayRuntime implements GatewayClientApi {
 
     public dispose(): void {
         this.closed = true;
-        this.clearReconnectTimer();
+
+        if (this.reconnectTimer !== undefined) {
+            window.clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = undefined;
+        }
+
         this.transport?.close();
         void this.service?.close();
         this.gateway?.dispose();
@@ -228,57 +232,58 @@ class GatewayRuntime implements GatewayClientApi {
             return Promise.resolve(this.gateway);
         }
 
-        this.connecting ??= this.connect();
+        this.connecting ??= (async () => {
+            const generation = this.generation;
+            const transport = new WebSocketGatewayTransport(
+                `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/client/stream`,
+                (event) => {
+                    for (const handler of this.nodeHandlers) {
+                        handler(event);
+                    }
+                },
+            );
 
-        return this.connecting;
-    }
+            this.transport = transport;
+            const closing = transport.closed.then(() => {
+                if (this.transport !== transport) {
+                    return;
+                }
 
-    private async connect(): Promise<Gateway> {
-        const generation = this.generation;
-        const transport = new WebSocketGatewayTransport(
-            `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/client/stream`,
-            (event) => this.publish(event),
-        );
-        this.transport = transport;
-        const closing = transport.closed.then(() => this.handleDisconnect(transport));
+                this.transport = undefined;
+                void this.service?.close();
+                this.gateway?.dispose();
+                this.service = undefined;
+                this.gateway = undefined;
+                this.connecting = undefined;
+                this.generation += 1;
+                this.scheduleReconnect();
+            });
 
-        try {
-            const gateway = await Gateway.create(transport);
+            try {
+                const gateway = await Gateway.create(transport);
 
-            if (this.closed || generation !== this.generation) {
-                gateway.dispose();
+                if (this.closed || generation !== this.generation) {
+                    gateway.dispose();
+                    transport.close();
+                    await closing;
+
+                    throw new Error("gateway connection was replaced");
+                }
+
+                this.gateway = gateway;
+                this.service = new StreamingService(gateway);
+                this.reconnectAttempt = 0;
+
+                return gateway;
+            } catch (error) {
                 transport.close();
                 await closing;
-
-                throw new Error("gateway connection was replaced");
+                this.connecting = undefined;
+                throw error;
             }
+        })();
 
-            this.gateway = gateway;
-            this.service = new StreamingService(gateway);
-            this.reconnectAttempt = 0;
-
-            return gateway;
-        } catch (error) {
-            transport.close();
-            await closing;
-            this.connecting = undefined;
-            throw error;
-        }
-    }
-
-    private handleDisconnect(transport: WebSocketGatewayTransport): void {
-        if (this.transport !== transport) {
-            return;
-        }
-
-        this.transport = undefined;
-        void this.service?.close();
-        this.gateway?.dispose();
-        this.service = undefined;
-        this.gateway = undefined;
-        this.connecting = undefined;
-        this.generation += 1;
-        this.scheduleReconnect();
+        return this.connecting;
     }
 
     private scheduleReconnect(): void {
@@ -292,19 +297,6 @@ class GatewayRuntime implements GatewayClientApi {
             this.reconnectTimer = undefined;
             void this.ensureGateway().catch(() => this.scheduleReconnect());
         }, delay);
-    }
-
-    private clearReconnectTimer(): void {
-        if (this.reconnectTimer !== undefined) {
-            window.clearTimeout(this.reconnectTimer);
-            this.reconnectTimer = undefined;
-        }
-    }
-
-    private publish(event: NodeEvent): void {
-        for (const handler of this.nodeHandlers) {
-            handler(event);
-        }
     }
 }
 
