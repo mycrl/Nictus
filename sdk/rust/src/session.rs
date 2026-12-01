@@ -387,6 +387,7 @@ impl MediaSessionCaptureController {
                 return;
             }
         };
+
         let screen_capture = match start_screen_capture(
             startup.config.monitor.clone(),
             &startup.config,
@@ -402,6 +403,7 @@ impl MediaSessionCaptureController {
                 return;
             }
         };
+
         let _captures = (audio_capture, screen_capture);
         tracing::info!(
             target: "nictus",
@@ -739,11 +741,13 @@ where
         signaling: signaling.clone(),
         media_active: media_active.clone(),
     })?;
+
     let observer = MediaSessionObserver {
         signaling: signaling.clone(),
         input: input.clone(),
         media_active,
     };
+
     let rtc = RTCConfigurationBuilder::default()
         .set_ice_servers(
             session
@@ -755,6 +759,7 @@ where
         )
         .set_ice_candidate_pool_size(ice_candidate_pool_size)
         .build();
+
     let peer = RTCPeerConnection::new(
         &rtc,
         VideoCodecConfig {
