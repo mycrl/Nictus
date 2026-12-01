@@ -16,20 +16,12 @@ import {
     type VideoResolution,
     type VideoSettings,
 } from "@nictus/gateway";
+import { InputController, type InputControllerOptions, type MouseMode } from "./input.js";
+import { StreamingSession, type StreamStats, type StreamingRtcConfiguration } from "./session.js";
 
-import { InputController, type InputControllerOptions, type MouseMode } from "./input";
-import {
-    StreamingSession,
-    type StreamStats,
-    type StreamingRtcConfiguration,
-    type StreamingSessionOptions,
-} from "./session";
-
-/** Transport abstraction implemented by the embedding application. */
-export type Transport = GatewayObserver;
-
-export { Gateway, StreamingSession };
+export { Gateway };
 export type {
+    GatewayObserver,
     IceCandidate,
     IceServer,
     Node,
@@ -40,36 +32,130 @@ export type {
     SessionInfo,
     SessionParams,
     Signal,
-    StreamStats,
-    StreamingRtcConfiguration,
-    StreamingSessionOptions,
     VideoCapabilities,
     VideoCodec,
     VideoResolution,
     VideoSettings,
 };
+export type { StreamStats, StreamingRtcConfiguration } from "./session.js";
 
-/** DOM input options accepted by the high-level connection facade. */
+/** Codec selected for one inbound video stream. */
+export type StreamCodec = "h264" | "av1";
+
+/** Encoded video dimensions requested for one streaming connection. */
+export interface StreamResolution {
+    /** Visible width in pixels. */
+    width: number;
+    /** Visible height in pixels. */
+    height: number;
+}
+
+/** Video quality requested when opening a streaming connection. */
+export interface StreamVideoSettings {
+    /** Encoder used by the node. */
+    codec: StreamCodec;
+    /** Requested encoded resolution. */
+    resolution: StreamResolution;
+    /** Maximum encoded frame rate. */
+    frameRate: number;
+    /** Maximum target bitrate in kilobits per second. */
+    bitrateKbps: number;
+}
+
+/** Parameters used to open one media connection to a node. */
+export interface StreamRequest {
+    /** Node that will host the session. */
+    nodeId: string;
+    /** Requested video quality. */
+    video: StreamVideoSettings;
+}
+
+/** DOM input behavior applied when an input element is attached. */
 export type StreamingInputOptions = Omit<InputControllerOptions, "element" | "send">;
 
-/** Options for one high-level streaming connection. */
+/** Optional behavior for one high-level streaming connection. */
 export interface StreamingConnectionOptions {
-    /** WebRTC peer-connection options. */
-    session?: StreamingSessionOptions;
-    /** Optional DOM input behavior applied when an input element is attached. */
+    /** Additional peer-connection options. ICE servers always come from the gateway. */
+    rtcConfiguration?: StreamingRtcConfiguration;
+    /** Keyboard and pointer behavior used when input is attached. */
     input?: StreamingInputOptions;
 }
 
-/**
- * High-level session facade combining WebRTC and optional browser input.
- *
- * Media rendering remains an application concern through {@link mediaStream}.
- * Input is enabled only after the caller attaches an element.
- */
-export class StreamingConnection extends EventTarget {
-    /** Low-level WebRTC and signaling session. */
-    public readonly stream: StreamingSession;
+/** Options controlling SDK-managed stream statistics sampling. */
+export interface StreamStatsSubscriptionOptions {
+    /** Sampling interval in milliseconds. Values below 100 are clamped to 100. */
+    intervalMs?: number;
+    /** Whether to emit one sample immediately after subscribing. */
+    emitImmediately?: boolean;
+}
 
+/**
+ * One active media connection to a remote node.
+ *
+ * The connection owns WebRTC signaling, the peer connection, MediaStream,
+ * input data channel, and statistics sampling. The embedding application keeps
+ * ownership of the gateway connection, video rendering, and UI state.
+ *
+ * Events:
+ * - `connectionstatechange` carries `RTCPeerConnectionState` in `detail`.
+ * - `controlchange` carries the enabled state in `detail`.
+ * - `mousemodechange` carries {@link MouseMode} in `detail`.
+ * - `close` is emitted exactly once after all resources are released.
+ */
+export interface StreamingConnection extends EventTarget {
+    /** Server-assigned session identifier. */
+    readonly id: string;
+    /** Node hosting this connection. */
+    readonly nodeId: string;
+    /** Video quality selected when the connection was opened. */
+    readonly settings: StreamVideoSettings;
+    /** Inbound audio and video. Tracks may be added after connection creation. */
+    readonly mediaStream: MediaStream;
+    /** Current aggregate peer-connection state. */
+    readonly connectionState: RTCPeerConnectionState;
+    /** Whether this connection has completed shutdown. */
+    readonly isClosed: boolean;
+
+    /**
+     * Attaches the element that receives keyboard and pointer input.
+     *
+     * Input collection starts only after `setControlEnabled(true)`.
+     * Calling this again detaches the previous element without affecting media.
+     */
+    attachInput(element: HTMLElement, options?: StreamingInputOptions): void;
+
+    /** Detaches and stops input collection without closing the media connection. */
+    detachInput(): void;
+
+    /** Enables or disables browser-to-node input. */
+    setControlEnabled(enabled: boolean): void;
+
+    /** Selects desktop or relative game mouse input. */
+    setMouseMode(mode: MouseMode): void;
+
+    /**
+     * Subscribes to periodically sampled stream statistics.
+     *
+     * All active subscriptions share one sampler. Sampling starts immediately
+     * when requested and stops when the last subscription is removed or the
+     * connection closes. The returned unsubscribe function is idempotent.
+     */
+    subscribeStats(
+        listener: (stats: StreamStats) => void,
+        options?: StreamStatsSubscriptionOptions,
+    ): () => void;
+
+    /** Closes input, signaling, the peer connection, and the server-side session. */
+    close(): Promise<void>;
+}
+
+class MediaConnection extends EventTarget implements StreamingConnection {
+    public readonly id: string;
+    public readonly nodeId: string;
+    public readonly settings: StreamVideoSettings;
+
+    private readonly stream: StreamingSession;
+    private readonly stats: StatsSampler;
     private input?: InputController;
     private inputElement?: HTMLElement;
     private inputOptions: StreamingInputOptions;
@@ -78,56 +164,63 @@ export class StreamingConnection extends EventTarget {
     private mouseMode: MouseMode = "absolute";
     private closed = false;
 
-    private constructor(stream: StreamingSession, options: StreamingConnectionOptions) {
+    private constructor(
+        stream: StreamingSession,
+        request: StreamRequest,
+        options: StreamingConnectionOptions,
+    ) {
         super();
         this.stream = stream;
+        this.id = stream.session.id;
+        this.nodeId = stream.session.node;
+        this.settings = {
+            ...request.video,
+            resolution: { ...request.video.resolution },
+        };
+
         this.inputOptions = options.input ?? {};
-        this.stream.addEventListener("connectionstatechange", (event) => {
-            this.dispatchEvent(
-                new CustomEvent<RTCPeerConnectionState>("connectionstatechange", {
-                    detail: (event as CustomEvent<RTCPeerConnectionState>).detail,
-                }),
-            );
-        });
-        this.stream.addEventListener("close", () => {
-            void this.close();
-        });
+        this.stats = new StatsSampler(() => stream.getStats());
+        this.stream.addEventListener("connectionstatechange", this.handleConnectionStateChange);
+        this.stream.addEventListener("close", this.handleSessionClose);
         document.addEventListener("pointerlockchange", this.handlePointerLockChange);
     }
 
-    /** Opens one gateway session and wraps it with optional input control. */
     static async open(
         gateway: Gateway,
-        params: SessionParams,
-        options: StreamingConnectionOptions = {},
-    ): Promise<StreamingConnection> {
-        return new StreamingConnection(
-            await StreamingSession.open(gateway, params, options.session),
-            options,
+        request: StreamRequest,
+        options: StreamingConnectionOptions,
+    ): Promise<MediaConnection> {
+        const stream = await StreamingSession.open(
+            gateway,
+            {
+                node: request.nodeId,
+                settings: {
+                    codec: request.video.codec,
+                    resolution: { ...request.video.resolution },
+                    fps: request.video.frameRate,
+                    bitrateKbps: request.video.bitrateKbps,
+                },
+            },
+            {
+                rtcConfiguration: options.rtcConfiguration,
+            },
         );
+
+        return new MediaConnection(stream, request, options);
     }
 
-    /** Server-created session metadata. */
-    public get session(): Session {
-        return this.stream.session;
-    }
-
-    /** Inbound media tracks. */
     public get mediaStream(): MediaStream {
         return this.stream.mediaStream;
     }
 
-    /** Input data channel managed together with the session. */
-    public get inputChannel(): RTCDataChannel {
-        return this.stream.inputChannel;
-    }
-
-    /** Current peer-connection state. */
     public get connectionState(): RTCPeerConnectionState {
         return this.stream.connectionState;
     }
 
-    /** Attaches the DOM element used for keyboard and pointer input. */
+    public get isClosed(): boolean {
+        return this.closed;
+    }
+
     public attachInput(
         element: HTMLElement,
         options: StreamingInputOptions = this.inputOptions,
@@ -138,7 +231,6 @@ export class StreamingConnection extends EventTarget {
         this.syncInput();
     }
 
-    /** Detaches and stops DOM input without closing the stream. */
     public detachInput(): void {
         this.inputCleanup?.();
         this.inputCleanup = undefined;
@@ -147,8 +239,11 @@ export class StreamingConnection extends EventTarget {
         this.inputElement = undefined;
     }
 
-    /** Enables or disables browser-to-node input. */
     public setControlEnabled(enabled: boolean): void {
+        if (this.closed || this.controlEnabled === enabled) {
+            return;
+        }
+
         this.controlEnabled = enabled;
         this.dispatchEvent(
             new CustomEvent<boolean>("controlchange", {
@@ -163,8 +258,11 @@ export class StreamingConnection extends EventTarget {
         }
     }
 
-    /** Selects desktop or relative game mouse input. */
     public setMouseMode(mode: MouseMode): void {
+        if (this.closed || this.mouseMode === mode) {
+            return;
+        }
+
         this.mouseMode = mode;
         this.dispatchEvent(
             new CustomEvent<MouseMode>("mousemodechange", {
@@ -181,17 +279,13 @@ export class StreamingConnection extends EventTarget {
         }
     }
 
-    /** Encoded input sent directly without the optional InputController. */
-    public sendInput(message: Uint8Array): boolean {
-        return this.stream.sendInput(message);
+    public subscribeStats(
+        listener: (stats: StreamStats) => void,
+        options: StreamStatsSubscriptionOptions = {},
+    ): () => void {
+        return this.stats.subscribe(listener, options);
     }
 
-    /** Returns current inbound video and network statistics. */
-    public getStats(): Promise<StreamStats | undefined> {
-        return this.stream.getStats();
-    }
-
-    /** Closes input, WebRTC, signaling, and the server-side session. */
     public async close(): Promise<void> {
         if (this.closed) {
             return;
@@ -199,6 +293,9 @@ export class StreamingConnection extends EventTarget {
 
         this.closed = true;
         document.removeEventListener("pointerlockchange", this.handlePointerLockChange);
+        this.stream.removeEventListener("connectionstatechange", this.handleConnectionStateChange);
+        this.stream.removeEventListener("close", this.handleSessionClose);
+        this.stats.stop();
         this.detachInput();
         await this.stream.close();
         this.dispatchEvent(new Event("close"));
@@ -228,6 +325,7 @@ export class StreamingConnection extends EventTarget {
                     this.stream.sendInput(message);
                 },
             });
+
             input.start();
             this.input = input;
             void input.lockKeyboard([
@@ -252,17 +350,22 @@ export class StreamingConnection extends EventTarget {
                 this.stream.inputChannel.removeEventListener("open", open);
                 start();
             };
+
             const closed = () => {
                 this.stopInput();
-                this.controlEnabled = false;
-                this.dispatchEvent(
-                    new CustomEvent<boolean>("controlchange", {
-                        detail: false,
-                    }),
-                );
+                if (this.controlEnabled) {
+                    this.controlEnabled = false;
+                    this.dispatchEvent(
+                        new CustomEvent<boolean>("controlchange", {
+                            detail: false,
+                        }),
+                    );
+                }
             };
+
             this.stream.inputChannel.addEventListener("open", open, { once: true });
             this.stream.inputChannel.addEventListener("close", closed);
+
             this.inputCleanup = () => {
                 this.stream.inputChannel.removeEventListener("open", open);
                 this.stream.inputChannel.removeEventListener("close", closed);
@@ -281,6 +384,18 @@ export class StreamingConnection extends EventTarget {
         }
     }
 
+    private readonly handleSessionClose = (): void => {
+        void this.close();
+    };
+
+    private readonly handleConnectionStateChange = (): void => {
+        this.dispatchEvent(
+            new CustomEvent<RTCPeerConnectionState>("connectionstatechange", {
+                detail: this.stream.connectionState,
+            }),
+        );
+    };
+
     private readonly handlePointerLockChange = (): void => {
         if (document.pointerLockElement === this.inputElement || this.mouseMode !== "relative") {
             return;
@@ -291,30 +406,52 @@ export class StreamingConnection extends EventTarget {
 }
 
 /**
- * High-level streaming SDK facade.
+ * High-level media streaming facade backed by an application-owned Gateway.
  *
- * It owns streaming connections and optional browser input. Gateway RPC
- * lifecycle remains the application's responsibility.
+ * The service owns only connections opened through {@link connect}. It does not
+ * dispose the gateway and does not query node discovery, previews, or session
+ * occupancy; applications use their Gateway for those operations.
  */
 export class StreamingService {
     private readonly connections = new Map<string, StreamingConnection>();
     private closed = false;
 
-    /** Opens and tracks one high-level streaming connection. */
-    public async openConnection(
-        gateway: Gateway,
-        params: SessionParams,
+    /** Creates a service backed by one application-managed Gateway. */
+    public constructor(private readonly gateway: Gateway) {}
+
+    /**
+     * Opens and tracks one media connection.
+     *
+     * The gateway derives session metadata and ICE servers server-side. This
+     * method starts WebRTC negotiation before resolving.
+     */
+    public async connect(
+        request: StreamRequest,
         options: StreamingConnectionOptions = {},
     ): Promise<StreamingConnection> {
         if (this.closed) {
             throw new Error("streaming service is closed");
         }
 
-        const connection = await StreamingConnection.open(gateway, params, options);
-        this.connections.set(connection.session.id, connection);
+        const connection = await MediaConnection.open(this.gateway, request, options);
+        if (this.closed) {
+            await connection.close();
+
+            throw new Error("streaming service was closed while connecting");
+        }
+
+        this.connections.set(connection.id, connection);
         connection.addEventListener("close", () => {
-            this.connections.delete(connection.session.id);
+            if (this.connections.get(connection.id) === connection) {
+                this.connections.delete(connection.id);
+            }
         });
+
+        if (connection.isClosed) {
+            this.connections.delete(connection.id);
+
+            throw new Error("streaming connection closed while opening");
+        }
 
         return connection;
     }
@@ -331,7 +468,7 @@ export class StreamingService {
         await connection?.close();
     }
 
-    /** Closes every tracked streaming connection. */
+    /** Closes every tracked connection while leaving the Gateway untouched. */
     public async close(): Promise<void> {
         if (this.closed) {
             return;
@@ -341,6 +478,94 @@ export class StreamingService {
         await Promise.allSettled(
             Array.from(this.connections.values(), (connection) => connection.close()),
         );
+
         this.connections.clear();
+    }
+}
+
+class StatsSampler {
+    private readonly listeners = new Map<(stats: StreamStats) => void, number>();
+    private timer?: ReturnType<typeof setInterval>;
+    private sampling = false;
+    private stopped = false;
+
+    public constructor(private readonly sample: () => Promise<StreamStats | undefined>) {}
+
+    public subscribe(
+        listener: (stats: StreamStats) => void,
+        options: StreamStatsSubscriptionOptions,
+    ): () => void {
+        if (this.stopped) {
+            return () => {};
+        }
+
+        const intervalMs = Math.max(100, options.intervalMs ?? 500);
+        this.listeners.set(listener, intervalMs);
+        this.schedule();
+
+        if (options.emitImmediately ?? true) {
+            void this.sampleOnce();
+        }
+
+        let active = true;
+
+        return () => {
+            if (!active) {
+                return;
+            }
+
+            active = false;
+            this.listeners.delete(listener);
+            this.schedule();
+        };
+    }
+
+    public stop(): void {
+        this.stopped = true;
+        this.listeners.clear();
+
+        if (this.timer !== undefined) {
+            clearInterval(this.timer);
+            this.timer = undefined;
+        }
+    }
+
+    private schedule(): void {
+        if (this.timer !== undefined) {
+            clearInterval(this.timer);
+            this.timer = undefined;
+        }
+
+        if (this.stopped || this.listeners.size === 0) {
+            return;
+        }
+
+        const intervalMs = Math.min(...this.listeners.values());
+        this.timer = setInterval(() => {
+            void this.sampleOnce();
+        }, intervalMs);
+    }
+
+    private async sampleOnce(): Promise<void> {
+        if (this.sampling || this.stopped) {
+            return;
+        }
+
+        this.sampling = true;
+
+        try {
+            const stats = await this.sample();
+            if (!stats || this.stopped) {
+                return;
+            }
+
+            for (const listener of this.listeners.keys()) {
+                listener(stats);
+            }
+        } catch {
+            // Browser stats can fail transiently while a peer is transitioning.
+        } finally {
+            this.sampling = false;
+        }
     }
 }

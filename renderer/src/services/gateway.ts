@@ -1,16 +1,16 @@
 import {
     Gateway,
+    type GatewayObserver,
     StreamingService,
-    StreamingConnection,
+    type StreamingConnection,
     type Node,
     type NodeEvent,
     type SessionInfo,
-    type SessionParams,
-    type Transport,
-} from "@nictus/streaming";
+    type VideoSettings,
+} from "@nictus/sdk";
 
 /** Application-owned WebSocket transport for the gateway byte stream. */
-class WebSocketGatewayTransport implements Transport {
+class WebSocketGatewayTransport implements GatewayObserver {
     private readonly socket: WebSocket;
     private readonly outbound: Uint8Array[] = [];
     private readonly messageHandlers = new Set<(message: Uint8Array) => void>();
@@ -144,7 +144,7 @@ interface GatewayClientApi {
     getNodes(): Promise<Node[]>;
     getSessions(): Promise<SessionInfo[]>;
     getSnapshot(nodeId: string): Promise<Uint8Array | undefined>;
-    openSession(params: SessionParams): Promise<StreamingConnection>;
+    openSession(nodeId: string, settings: VideoSettings): Promise<StreamingConnection>;
     getSession(sessionId: string): StreamingConnection | undefined;
     closeSession(sessionId: string): Promise<void>;
 }
@@ -187,10 +187,21 @@ class GatewayRuntime implements GatewayClientApi {
         return (await this.ensureGateway()).getSnapshot(nodeId);
     }
 
-    public async openSession(params: SessionParams): Promise<StreamingConnection> {
-        const gateway = await this.ensureGateway();
+    public async openSession(
+        nodeId: string,
+        settings: VideoSettings,
+    ): Promise<StreamingConnection> {
+        await this.ensureGateway();
 
-        return this.service!.openConnection(gateway, params);
+        return this.service!.connect({
+            nodeId,
+            video: {
+                codec: settings.codec,
+                resolution: settings.resolution,
+                frameRate: settings.fps,
+                bitrateKbps: settings.bitrateKbps,
+            },
+        });
     }
 
     public getSession(sessionId: string): StreamingConnection | undefined {
@@ -243,7 +254,7 @@ class GatewayRuntime implements GatewayClientApi {
             }
 
             this.gateway = gateway;
-            this.service = new StreamingService();
+            this.service = new StreamingService(gateway);
             this.reconnectAttempt = 0;
 
             return gateway;

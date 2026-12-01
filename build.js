@@ -52,8 +52,8 @@ const FFMPEG_URL =
     `https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/` +
     `autobuild-2026-11-18-12-39/${FFMPEG_ARCHIVE}`;
 
-if (command !== "setup" && command !== "build") {
-    fail(`unknown command "${command}"; expected setup or build`);
+if (command !== "setup" && command !== "build" && command !== "gateway") {
+    fail(`unknown command "${command}"; expected setup, build, or gateway`);
 }
 
 if (clean) {
@@ -62,8 +62,10 @@ if (clean) {
 
 if (command === "setup") {
     await setup();
-} else {
+} else if (command === "build") {
     await build();
+} else {
+    await phase("WebAssembly Gateway", buildGatewayWasm);
 }
 
 async function setup() {

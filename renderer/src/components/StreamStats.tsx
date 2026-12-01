@@ -1,18 +1,18 @@
 import { useTranslation } from "react-i18next";
 
-import type { Session, StreamStats } from "@nictus/streaming";
+import type { StreamStats, StreamVideoSettings } from "@nictus/sdk";
 
 export type StatsMode = "off" | "compact" | "full";
 
 export function StreamStatsOverlay({
     mode,
     stats,
-    session,
+    settings,
     connectionState,
 }: {
     mode: Exclude<StatsMode, "off">;
     stats?: StreamStats;
-    session: Session;
+    settings: StreamVideoSettings;
     connectionState: RTCPeerConnectionState;
 }) {
     const { t } = useTranslation();
@@ -68,11 +68,11 @@ export function StreamStatsOverlay({
                 />
                 <StatusItem
                     label={t("stream.codec")}
-                    value={session.settings.codec.toUpperCase()}
+                    value={settings.codec.toUpperCase()}
                 />
                 <StatusItem
                     label={t("stream.frame")}
-                    value={`${session.settings.resolution.width}×${session.settings.resolution.height}`}
+                    value={`${settings.resolution.width}×${settings.resolution.height}`}
                 />
             </div>
         </div>

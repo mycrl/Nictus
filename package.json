@@ -5,7 +5,7 @@
     "scripts": {
         "setup": "node build.js setup",
         "build": "node build.js build",
-        "build:gateway": "yarn workspace @nictus/gateway build",
+        "build:gateway": "node build.js gateway",
         "build:renderer": "yarn workspace @nictus/renderer build",
         "build:browser": "yarn build:renderer"
     },

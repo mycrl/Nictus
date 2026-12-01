@@ -1,7 +1,8 @@
 {
     "name": "@nictus/gateway",
-    "private": true,
     "version": "0.1.0",
+    "description": "Browser-side Nictus gateway and WebAssembly transport runtime",
+    "license": "MIT",
     "type": "module",
     "files": [
         "./index.ts",

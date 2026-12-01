@@ -17,15 +17,21 @@ interface ScanCodeValue {
     extended: boolean;
 }
 
+/** Windows virtual-key code or PC scan code used by a keyboard event. */
 export type InputKey = { virtual: number } | { scan: ScanCodeValue };
 
+/** One keyboard transition delivered to the node. */
 export interface KeyboardInputEvent {
+    /** Key identity and scan-code metadata. */
     key: InputKey;
+    /** Whether the key was pressed or released. */
     state: KeyState;
 }
 
+/** Mouse button supported by the remote input protocol. */
 export type MouseButton = "left" | "right" | "middle" | "x1" | "x2";
 
+/** One pointer movement, button, or wheel event delivered to the node. */
 export type MouseInputEvent =
     | { moveRelative: { dx: number; dy: number } }
     | { moveAbsolute: { x: number; y: number } }
@@ -33,14 +39,21 @@ export type MouseInputEvent =
     | { wheel: { delta: number } }
     | { horizontalWheel: { delta: number } };
 
+/** MessagePack payload accepted by the node input worker. */
 export type InputMessage = { keyboard: KeyboardInputEvent } | { mouse: MouseInputEvent };
 
+/** Receives one encoded input message. */
 export type InputMessageSink = (message: Uint8Array) => void;
 
+/** DOM element and behavior used by {@link InputController}. */
 export interface InputControllerOptions {
+    /** Element that receives pointer capture and click activation. */
     element: HTMLElement;
+    /** Callback that sends encoded input to the active data channel. */
     send: InputMessageSink;
+    /** Whether handled browser events should call `preventDefault`. */
     preventDefault?: boolean;
+    /** Whether clicking the element requests pointer lock. */
     pointerLockOnClick?: boolean;
 }
 
@@ -215,10 +228,17 @@ export class InputController {
         this.keyboardLock = (navigator as Navigator & { keyboard?: KeyboardLock }).keyboard;
     }
 
+    /** Whether browser event listeners and input capture are active. */
     get isActive(): boolean {
         return this.active;
     }
 
+    /**
+     * Starts capturing keyboard, pointer, button, and wheel events.
+     *
+     * Repeated calls are safe. Editable targets are ignored so application
+     * forms remain usable while remote input is enabled.
+     */
     start(): void {
         if (this.active) {
             return;
@@ -241,6 +261,11 @@ export class InputController {
         this.element.addEventListener("contextmenu", this.handleContextMenu);
     }
 
+    /**
+     * Stops capture and releases every locally pressed key and mouse button.
+     *
+     * Repeated calls are safe.
+     */
     stop(): void {
         if (!this.active) {
             return;
@@ -266,10 +291,16 @@ export class InputController {
         }
     }
 
+    /** Alias for {@link stop}; it does not close the streaming connection. */
     dispose(): void {
         this.stop();
     }
 
+    /**
+     * Requests pointer lock with unadjusted movement when supported.
+     *
+     * Browsers may reject the request without user activation.
+     */
     async requestPointerLock(): Promise<void> {
         const request = (
             this.element.requestPointerLock as unknown as (
@@ -286,6 +317,7 @@ export class InputController {
         }
     }
 
+    /** Requests Keyboard Lock for the supplied DOM key codes when available. */
     async lockKeyboard(codes: string[]): Promise<void> {
         try {
             await this.keyboardLock?.lock(codes);
@@ -294,10 +326,12 @@ export class InputController {
         }
     }
 
+    /** Releases a previous Keyboard Lock request. */
     unlockKeyboard(): void {
         this.keyboardLock?.unlock();
     }
 
+    /** Emits key-up and button-up events for every locally held input. */
     releaseAll(): void {
         for (const key of this.pressedKeys.values()) {
             this.emit({ keyboard: { key, state: "up" } });

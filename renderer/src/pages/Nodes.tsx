@@ -9,7 +9,7 @@ import {
     type VideoCodec,
     type VideoResolution,
     type VideoSettings,
-} from "@nictus/streaming";
+} from "@nictus/sdk";
 import { LanguageSwitcher } from "../components/LanguageSwitcher";
 import { gatewayClient } from "../services/gateway";
 
@@ -144,11 +144,8 @@ export default function NodesPage() {
         setError(undefined);
 
         try {
-            const session = await gatewayClient.openSession({
-                node: node.id,
-                settings,
-            });
-            navigate(`/stream/${session.session.id}`);
+            const session = await gatewayClient.openSession(node.id, settings);
+            navigate(`/stream/${session.id}`);
         } catch (reason) {
             await gatewayClient.getSessions().then(setSessions).catch(() => {});
             setError(String(reason));

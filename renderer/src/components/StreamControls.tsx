@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import { setLanguage } from "../i18n";
 import type { StatsMode } from "./StreamStats";
-import type { MouseMode } from "@nictus/streaming/input";
+import type { MouseMode } from "@nictus/sdk/input";
 
 const POSITION_KEY = "nictus.stream.settings.position";
 const BUTTON_SIZE = 44;

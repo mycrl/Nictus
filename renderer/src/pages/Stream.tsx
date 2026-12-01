@@ -3,11 +3,11 @@ import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router-dom";
 
 import {
-    StreamingConnection,
-    type Session,
+    type StreamingConnection,
     type StreamStats,
-} from "@nictus/streaming";
-import type { MouseMode } from "@nictus/streaming/input";
+    type StreamVideoSettings,
+} from "@nictus/sdk";
+import type { MouseMode } from "@nictus/sdk/input";
 
 import { LanguageSwitcher } from "../components/LanguageSwitcher";
 import { StreamControls } from "../components/StreamControls";
@@ -20,7 +20,7 @@ export default function StreamPage() {
     const root = useRef<HTMLElement | null>(null);
     const player = useRef<HTMLVideoElement | null>(null);
     const connection = useRef<StreamingConnection | null>(null);
-    const [session, setSession] = useState<Session>();
+    const [settings, setSettings] = useState<StreamVideoSettings>();
     const [error, setError] = useState<string>();
     const [stats, setStats] = useState<StreamStats>();
     const [connectionState, setConnectionState] = useState<RTCPeerConnectionState>("new");
@@ -46,7 +46,7 @@ export default function StreamPage() {
 
         let active = true;
         connection.current = stream;
-        setSession(stream.session);
+        setSettings(stream.settings);
         setConnectionState(stream.connectionState);
         element.srcObject = stream.mediaStream;
         element.muted = true;
@@ -82,26 +82,22 @@ export default function StreamPage() {
         stream.addEventListener("controlchange", handleControl);
         stream.addEventListener("close", handleClose);
 
-        const statsTimer = window.setInterval(() => {
-            void stream
-                .getStats()
-                .then((value) => {
-                    if (active) {
-                        setStats(value);
-                    }
-                })
-                .catch(() => {});
-        }, 500);
+        const unsubscribeStats = stream.subscribeStats((value) => {
+            if (active) {
+                setStats(value);
+            }
+        });
 
         return () => {
             active = false;
-            window.clearInterval(statsTimer);
             stream.removeEventListener("connectionstatechange", handleState);
             stream.removeEventListener("mousemodechange", handleMouseMode);
             stream.removeEventListener("controlchange", handleControl);
             stream.removeEventListener("close", handleClose);
+            unsubscribeStats();
             element.srcObject = null;
             connection.current = null;
+            setSettings(undefined);
             setStats(undefined);
             void stream.close();
         };
@@ -197,22 +193,22 @@ export default function StreamPage() {
                 muted
             />
 
-            {!session && (
+            {!settings && (
                 <div className='absolute inset-0 flex items-center justify-center bg-black text-[10px] tracking-[0.2em] text-zinc-600 uppercase'>
                     {t("stream.resolving")}
                 </div>
             )}
 
-            {session && statsMode !== "off" && (
+            {settings && statsMode !== "off" && (
                 <StreamStatsOverlay
                     connectionState={connectionState}
                     mode={statsMode}
-                    session={session}
+                    settings={settings}
                     stats={stats}
                 />
             )}
 
-            {session && (
+            {settings && (
                 <StreamControls
                     audioEnabled={audioEnabled}
                     controlEnabled={controlEnabled}

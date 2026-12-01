@@ -9,7 +9,7 @@
         "preview": "vite preview"
     },
     "dependencies": {
-        "@nictus/streaming": "1.0.0",
+        "@nictus/sdk": "1.0.0",
         "@tailwindcss/vite": "4.3.5",
         "i18next": "27.2.8",
         "react": "19.3.1",

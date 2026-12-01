@@ -31,8 +31,9 @@ Nictus is a low-latency Windows desktop capture and WebRTC streaming system.
   re-exported `gateway` and `protorpc` modules.
 - `crates/gateway`: transport-neutral protorpc services, clients, node discovery,
   browser events, session forwarding, and snapshot RPCs. It builds for native
-  and wasm. Physical WebSocket and yamux ownership belongs to `bin/router` and
-  `bin/node`.
+  and wasm. Its browser wrapper and generated WASM are published as the
+  `@nictus/gateway` npm package. Physical WebSocket and yamux ownership belongs
+  to `bin/router` and `bin/node`.
 - `crates/hal`: Windows hardware interop. It owns encoder adapter/device
   selection, shared texture import, keyed-mutex leases, and imported texture
   caches.
@@ -48,10 +49,12 @@ Nictus is a low-latency Windows desktop capture and WebRTC streaming system.
 - `crates/streaming`: librtc C ABI wrappers, tracks, connections, WebRTC codec
   adapters, and the Rust/C++ bridge.
 - `crates/input`: Browser-to-host mouse and keyboard injection.
-- `packages/streaming`: browser SDK. Its unified facade owns WebRTC sessions,
-  media streams, optional DOM input, and statistics. Gateway RPC stays a
-  separate primitive owned by the application. `@nictus/streaming/session`
-  remains the DOM-free WebRTC primitive.
+- `sdk/typescript`: Browser SDK published as `@nictus/sdk`. It depends on and
+  re-exports `@nictus/gateway`, keeps Gateway lifecycle and discovery
+  application-owned, and exposes high-level `StreamingService` media
+  connections with WebRTC, MediaStream, input, and managed statistics.
+  Lower-level WebRTC and input primitives remain available through the
+  `./session` and `./input` subpaths.
 - `renderer`: React browser application. It implements the SDK transport,
   binds media to DOM elements, provides UI, and must not reintroduce mock node
   or media data.
@@ -63,11 +66,11 @@ Nictus is a low-latency Windows desktop capture and WebRTC streaming system.
   `interop`; applications should use `nictus::interop` instead of depending on
   the interop crate directly.
 
-The browser SDK exposes `StreamingService` as its unified streaming entry point.
-It creates tracked `StreamingConnection` objects but does not own a Gateway.
-`Gateway`, `StreamingSession`, and `@nictus/streaming/input` remain available as
-lower-level extension points. The root package must not implement a concrete
-WebSocket transport.
+The browser SDK exposes `StreamingService` as its unified media-connection entry
+point. Applications create and dispose a `Gateway`, while the SDK converts
+friendly stream settings into Gateway session requests and tracks
+`StreamingConnection` objects. The root package must not implement a concrete
+WebSocket transport; applications provide `GatewayObserver`.
 
 The primary video path is:
 
