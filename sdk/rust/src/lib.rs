@@ -9,7 +9,7 @@ pub mod session;
 
 #[cfg(feature = "media")]
 use std::sync::{
-    LazyLock,
+    Arc, LazyLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -17,10 +17,13 @@ use std::sync::{
 pub use capture;
 
 #[cfg(feature = "media")]
-pub use codec;
+pub mod codec;
 
 #[cfg(feature = "media")]
 pub use input;
+
+#[cfg(feature = "media")]
+pub use hal;
 
 #[cfg(feature = "media")]
 pub use interop;
@@ -82,17 +85,38 @@ pub(crate) fn ensure_initialized() -> session::Result<()> {
     }
 }
 
-/// Convenience SDK facade.
+/// One Nictus SDK instance and its shared D3D11 graphics device.
 #[cfg(feature = "media")]
-pub struct Nictus;
+pub struct Nictus {
+    graphics: Arc<hal::Graphics>,
+}
 
 #[cfg(feature = "media")]
 impl Nictus {
+    /// Creates the SDK graphics device.
+    ///
+    /// Call [`initialize`] before creating the instance. The returned value can
+    /// be shared by multiple concurrent media sessions, but each process should
+    /// normally create one instance.
+    pub fn new() -> session::Result<Self> {
+        ensure_initialized()?;
+
+        Ok(Self {
+            graphics: Arc::new(hal::Graphics::new()?),
+        })
+    }
+
+    /// Returns the graphics device shared by this instance.
+    pub fn graphics(&self) -> &Arc<hal::Graphics> {
+        &self.graphics
+    }
+
     /// Creates one capture-backed media session.
     ///
     /// This forwards to [`session::create_media_session`], which owns the
     /// implementation.
     pub async fn create_media_session<H>(
+        &self,
         config: session::MediaSessionConfig,
         session: gateway::Session,
         signaling: H,
@@ -101,8 +125,7 @@ impl Nictus {
         H: session::MediaSessionSignaling + 'static,
     {
         ensure_initialized()?;
-        config.validate(&session)?;
 
-        session::create_media_session(config, session, signaling).await
+        session::create_media_session(config, session, signaling, self.graphics.clone()).await
     }
 }

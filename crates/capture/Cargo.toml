@@ -9,12 +9,17 @@ description = "Low-latency Windows display capture for Nictus"
 cpal = "0.18.2"
 thiserror = { workspace = true }
 tracing = { workspace = true }
+parking_lot = { workspace = true }
 convert = { workspace = true }
+hal = { workspace = true }
 windows-capture = "2.0.1"
+windows-future = "0.3.2"
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Gdi",
+    "Win32_System_Threading",
     "Win32_System_WinRT",
+    "Win32_UI_WindowsAndMessaging",
 ] }

@@ -33,7 +33,7 @@ struct ObserverContext {
 /// ```no_run
 /// use std::sync::mpsc::Sender;
 ///
-/// use rtc::{description::RTCIceCandidate, observer::RTCPeerConnectionObserver};
+/// use nictus_streaming::{description::RTCIceCandidate, observer::RTCPeerConnectionObserver};
 ///
 /// struct App {
 ///     ice_tx: Sender<RTCIceCandidate>,

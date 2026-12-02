@@ -7,6 +7,9 @@ description = "Windows hardware interop for Nictus"
 repository = "https://github.com/mycrl/Nictus"
 
 [dependencies]
+parking_lot = { workspace = true }
+convert = { workspace = true }
+tracing = { workspace = true }
 thiserror = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",

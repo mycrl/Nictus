@@ -2,10 +2,7 @@
 
 use std::{ffi::c_void, fmt, mem::size_of, ptr, slice, sync::Arc};
 
-use windows::{
-    Win32::Graphics::{Direct3D11::ID3D11Texture2D, Dxgi::IDXGIKeyedMutex},
-    core::Interface,
-};
+use hal::Texture;
 
 pub use codec::{AudioFrame, VideoFrame, VideoFramePayload, VideoFrameType};
 
@@ -32,8 +29,19 @@ impl std::error::Error for MediaConversionError {}
 /// Owns the C frame wrapper while WebRTC consumes it.
 pub(crate) struct RawVideoFrame {
     pub(crate) raw: crate::cxx::IVideoFrame,
-    lease: *mut c_void,
+    owner: *mut c_void,
     release: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+impl RawVideoFrame {
+    pub(crate) fn disarm(&mut self) {
+        self.owner = ptr::null_mut();
+    }
+
+    pub(crate) fn into_raw(mut self) -> crate::cxx::IVideoFrame {
+        self.disarm();
+        unsafe { ptr::read(&self.raw) }
+    }
 }
 
 /// Converts one codec frame into a borrowed C frame.
@@ -55,36 +63,28 @@ pub(crate) fn video_frame_to_raw(
             texture,
             array_index,
         } => {
-            let mut description =
-                windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
-            unsafe {
-                texture.GetDesc(&mut description);
-            }
-            let device = unsafe { texture.GetDevice() }
-                .map_err(|_| MediaConversionError::InvalidVideoFrame)?;
-            let lease = Arc::into_raw(Arc::clone(texture))
+            let owner = Arc::into_raw(Arc::clone(texture))
                 .cast_mut()
                 .cast::<c_void>();
+
             raw.buffer_type = crate::cxx::RTCVideoFrameBufferType::RTCVideoFrameBufferTypeNative;
             raw.native_frame = crate::cxx::RTCNativeVideoFrame {
                 kind: crate::cxx::RTCNativeFrameKind::RTCNativeFrameKindD3D11Texture,
-                device: device.as_raw(),
-                object: texture.as_raw(),
                 array_index: *array_index,
-                format: description.Format.0 as u32,
+                format: texture.format().0 as u32,
                 width: frame.width,
                 height: frame.height,
                 timestamp_us: frame.timestamp_us as i64,
                 rtp_timestamp: frame.rtp_timestamp,
-                texture_lease: crate::cxx::RTCVideoFrameLease {
-                    context: lease,
-                    retain: Some(retain_texture),
+                texture_owner: crate::cxx::RTCVideoFrameOwner {
+                    context: owner,
                     release: Some(release_texture),
                 },
             };
+
             Ok(RawVideoFrame {
                 raw,
-                lease,
+                owner,
                 release: Some(release_texture),
             })
         }
@@ -97,6 +97,7 @@ pub(crate) fn video_frame_to_raw(
                     .ok_or(MediaConversionError::InvalidVideoFrame)?,
                 0,
             ];
+
             let offset_v = offsets[1]
                 .checked_add(
                     (strides[1] as usize)
@@ -104,6 +105,7 @@ pub(crate) fn video_frame_to_raw(
                         .ok_or(MediaConversionError::InvalidVideoFrame)?,
                 )
                 .ok_or(MediaConversionError::InvalidVideoFrame)?;
+
             let required = offset_v
                 .checked_add(
                     (strides[2] as usize)
@@ -111,6 +113,7 @@ pub(crate) fn video_frame_to_raw(
                         .ok_or(MediaConversionError::InvalidVideoFrame)?,
                 )
                 .ok_or(MediaConversionError::InvalidVideoFrame)?;
+
             let chroma_width = frame.width.div_ceil(2);
             if data.len() < required
                 || strides[0] < frame.width
@@ -130,7 +133,7 @@ pub(crate) fn video_frame_to_raw(
             raw.strides[2] = strides[2];
             Ok(RawVideoFrame {
                 raw,
-                lease: ptr::null_mut(),
+                owner: ptr::null_mut(),
                 release: None,
             })
         }
@@ -139,7 +142,7 @@ pub(crate) fn video_frame_to_raw(
 
 /// Converts one borrowed C frame into an owned codec frame.
 pub(crate) fn video_frame_from_raw(
-    raw: &crate::cxx::IVideoFrame,
+    raw: &mut crate::cxx::IVideoFrame,
     ty: VideoFrameType,
 ) -> Result<VideoFrame, MediaConversionError> {
     if raw.width == 0 || raw.height == 0 || raw.timestamp < 0 {
@@ -150,30 +153,25 @@ pub(crate) fn video_frame_from_raw(
         crate::cxx::RTCVideoFrameBufferType::RTCVideoFrameBufferTypeNative => {
             let native = &raw.native_frame;
             if native.kind != crate::cxx::RTCNativeFrameKind::RTCNativeFrameKindD3D11Texture
-                || native.device.is_null()
-                || native.object.is_null()
                 || native.width != raw.width
                 || native.height != raw.height
-                || native.texture_lease.context.is_null()
-                || native.texture_lease.retain.is_none()
-                || native.texture_lease.release.is_none()
+                || native.texture_owner.context.is_null()
+                || native.texture_owner.release.is_none()
             {
                 return Err(MediaConversionError::InvalidVideoFrame);
             }
 
-            unsafe {
-                native.texture_lease.retain.unwrap()(native.texture_lease.context);
-            }
-            let texture =
-                unsafe { Arc::from_raw(native.texture_lease.context.cast::<ID3D11Texture2D>()) };
-            if texture.as_raw() != native.object {
-                drop(texture);
-                return Err(MediaConversionError::InvalidVideoFrame);
-            }
+            let array_index = native.array_index;
+            let owner = native.texture_owner.context;
+            raw.native_frame.texture_owner = crate::cxx::RTCVideoFrameOwner {
+                context: ptr::null_mut(),
+                release: None,
+            };
 
+            let texture = unsafe { Arc::from_raw(owner.cast::<Texture>()) };
             VideoFramePayload::D3D11Texture {
                 texture,
-                array_index: native.array_index,
+                array_index,
             }
         }
         crate::cxx::RTCVideoFrameBufferType::RTCVideoFrameBufferTypeI420 => {
@@ -209,6 +207,7 @@ fn pack_i420(raw: &crate::cxx::IVideoFrame) -> Result<(Vec<u8>, [u32; 3]), Media
         raw.strides[1] as usize,
         raw.strides[2] as usize,
     ];
+
     let minimum_strides = [width, chroma_width, chroma_width];
     let rows = [height, chroma_height, chroma_height];
     for index in 0..3 {
@@ -243,20 +242,12 @@ fn pack_i420(raw: &crate::cxx::IVideoFrame) -> Result<(Vec<u8>, [u32; 3]), Media
 
 impl Drop for RawVideoFrame {
     fn drop(&mut self) {
-        if !self.lease.is_null()
+        if !self.owner.is_null()
             && let Some(release) = self.release
         {
             unsafe {
-                release(self.lease);
+                release(self.owner);
             }
-        }
-    }
-}
-
-unsafe extern "C" fn retain_texture(context: *mut c_void) {
-    if !context.is_null() {
-        unsafe {
-            Arc::increment_strong_count(context.cast::<ID3D11Texture2D>());
         }
     }
 }
@@ -264,29 +255,7 @@ unsafe extern "C" fn retain_texture(context: *mut c_void) {
 unsafe extern "C" fn release_texture(context: *mut c_void) {
     if !context.is_null() {
         unsafe {
-            let texture = context.cast::<ID3D11Texture2D>();
-            Arc::increment_strong_count(texture);
-            let texture_ref = Arc::from_raw(texture);
-            let last_external = Arc::strong_count(&texture_ref) <= 3;
-            drop(texture_ref);
-
-            if last_external {
-                return_texture_to_writer(&*texture);
-            }
-
-            Arc::decrement_strong_count(texture);
-        }
-    }
-}
-
-unsafe fn return_texture_to_writer(texture: &ID3D11Texture2D) {
-    let Ok(mutex) = texture.cast::<IDXGIKeyedMutex>() else {
-        return;
-    };
-    unsafe {
-        if mutex.AcquireSync(1, 0).is_ok() {
-            let _ = mutex.ReleaseSync(0);
-            tracing::debug!("returned unused shared texture to capture");
+            drop(Arc::from_raw(context.cast::<Texture>()));
         }
     }
 }
@@ -333,7 +302,7 @@ impl From<&AudioFrame> for crate::cxx::IAudioFrame {
 pub(crate) trait MediaFrame: Send + Sync + 'static {
     type Raw;
 
-    unsafe fn from_raw(raw: &Self::Raw) -> Option<Self>
+    unsafe fn from_raw(raw: *mut Self::Raw) -> Option<Self>
     where
         Self: Sized;
 
@@ -343,8 +312,8 @@ pub(crate) trait MediaFrame: Send + Sync + 'static {
 impl MediaFrame for VideoFrame {
     type Raw = crate::cxx::IVideoFrame;
 
-    unsafe fn from_raw(raw: &Self::Raw) -> Option<Self> {
-        video_frame_from_raw(raw, VideoFrameType::Delta).ok()
+    unsafe fn from_raw(raw: *mut Self::Raw) -> Option<Self> {
+        video_frame_from_raw(unsafe { raw.as_mut() }?, VideoFrameType::Delta).ok()
     }
 
     unsafe fn free(raw: *mut Self::Raw) {
@@ -357,8 +326,8 @@ impl MediaFrame for VideoFrame {
 impl MediaFrame for AudioFrame {
     type Raw = crate::cxx::IAudioFrame;
 
-    unsafe fn from_raw(raw: &Self::Raw) -> Option<Self> {
-        AudioFrame::try_from(raw).ok()
+    unsafe fn from_raw(raw: *mut Self::Raw) -> Option<Self> {
+        AudioFrame::try_from(unsafe { raw.as_ref() }?).ok()
     }
 
     unsafe fn free(raw: *mut Self::Raw) {

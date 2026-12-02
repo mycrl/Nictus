@@ -4,8 +4,10 @@ use nictus::{
     Nictus,
     capture::{AudioCaptureOptions, list_audio_devices},
     gateway::{Session as GatewaySession, Signal, SignalInput, VideoCodec},
+    hal::Graphics,
     session::{MediaSession, MediaSessionConfig, MediaSessionSignaling, MediaSessionState},
 };
+use std::sync::Arc;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -21,6 +23,7 @@ impl HostSession {
         input: SignalInput,
         session: GatewaySession,
         config: &Config,
+        nictus: Arc<Nictus>,
     ) -> Result<()> {
         let session_id = session.id.clone();
         std::thread::Builder::new()
@@ -48,7 +51,7 @@ impl HostSession {
 
                     runtime.block_on(async move {
                         let result = async {
-                            HostSessionRuntime::new(output, session, &config)
+                            HostSessionRuntime::new(output, session, &config, nictus)
                                 .await?
                                 .run(input)
                                 .await
@@ -70,7 +73,11 @@ impl HostSession {
         Ok(())
     }
 
-    fn media_config(config: &Config, codec: VideoCodec) -> Result<MediaSessionConfig> {
+    fn media_config(
+        config: &Config,
+        codec: VideoCodec,
+        graphics: &Arc<Graphics>,
+    ) -> Result<MediaSessionConfig> {
         let monitor = Monitor::find(config.capture.monitor.as_deref())?;
         let audio = if config.audio.enabled {
             let device = match (config.audio.device.as_deref(), list_audio_devices()) {
@@ -111,7 +118,7 @@ impl HostSession {
         let mut media = MediaSessionConfig::new(monitor);
         media.audio = audio;
         media.ice_candidate_pool_size = config.streaming.ice_candidate_pool_size;
-        media.encoder_implementation = config.streaming.encoder(codec)?;
+        media.encoder_implementation = config.streaming.encoder(codec, graphics)?;
         media.cursor = config.capture.cursor;
         media.draw_border = config.capture.draw_border;
         media.input_enabled = config.input.enabled;
@@ -130,19 +137,21 @@ impl HostSessionRuntime {
         output: futures_channel::mpsc::Sender<Signal>,
         session: GatewaySession,
         config: &Config,
+        nictus: Arc<Nictus>,
     ) -> Result<Self> {
         let session_id = session.id.clone();
         let (failure_tx, failures) = tokio::sync::mpsc::unbounded_channel();
-        let media = Nictus::create_media_session(
-            HostSession::media_config(config, session.settings.codec)?,
-            session,
-            SessionSignaling {
-                outbound: output,
-                failures: failure_tx,
-                session_id,
-            },
-        )
-        .await?;
+        let media = nictus
+            .create_media_session(
+                HostSession::media_config(config, session.settings.codec, nictus.graphics())?,
+                session,
+                SessionSignaling {
+                    outbound: output,
+                    failures: failure_tx,
+                    session_id,
+                },
+            )
+            .await?;
 
         Ok(Self { media, failures })
     }

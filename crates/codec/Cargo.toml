@@ -7,6 +7,7 @@ description = "Media frame types and low-latency video codec"
 repository = "https://github.com/mycrl/Nictus"
 
 [dependencies]
+convert = { workspace = true }
 ffmpeg-sys-next = "9.1.1"
 hal = { workspace = true }
 parking_lot = { workspace = true }

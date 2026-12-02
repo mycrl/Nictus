@@ -6,6 +6,7 @@ license = "MIT"
 description = "Audio and video conversion for the Nictus media pipeline"
 
 [target.'cfg(windows)'.dependencies]
+ffmpeg-sys-next = "9.1.1"
 thiserror = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D11",

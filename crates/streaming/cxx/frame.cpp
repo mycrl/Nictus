@@ -64,13 +64,13 @@ NativeVideoFrameBuffer::NativeVideoFrameBuffer(int width, int height) : _width(w
 
 NativeVideoFrameBuffer::~NativeVideoFrameBuffer()
 {
-    ReleaseD3D11();
+    ReleaseTextureOwner();
 }
 
-webrtc::scoped_refptr<NativeVideoFrameBuffer> NativeVideoFrameBuffer::CreateD3D11(const RTCNativeVideoFrame *frame)
+webrtc::scoped_refptr<NativeVideoFrameBuffer> NativeVideoFrameBuffer::CreateNative(const RTCNativeVideoFrame *frame)
 {
-    if (!frame || !frame->device || !frame->object || frame->kind != RTCNativeFrameKindD3D11Texture ||
-        !frame->texture_lease.context || !frame->texture_lease.retain || !frame->texture_lease.release)
+    if (!frame || frame->kind != RTCNativeFrameKindD3D11Texture || !frame->texture_owner.context ||
+        !frame->texture_owner.release)
     {
         return nullptr;
     }
@@ -81,14 +81,9 @@ webrtc::scoped_refptr<NativeVideoFrameBuffer> NativeVideoFrameBuffer::CreateD3D1
         return nullptr;
     }
 
-    buffer->_d3d11_device = static_cast<ID3D11Device *>(reinterpret_cast<IUnknown *>(frame->device));
-    buffer->_d3d11_texture = static_cast<ID3D11Texture2D *>(reinterpret_cast<IUnknown *>(frame->object));
-    buffer->_d3d11_device->AddRef();
-    buffer->_d3d11_texture->AddRef();
-    buffer->_texture_lease = frame->texture_lease;
-    buffer->_texture_lease.retain(buffer->_texture_lease.context);
-    buffer->_d3d11_array_index = frame->array_index;
-    buffer->_d3d11_format = frame->format;
+    buffer->_texture_owner = frame->texture_owner;
+    buffer->_texture_array_index = frame->array_index;
+    buffer->_texture_format = frame->format;
     return buffer;
 }
 
@@ -123,73 +118,55 @@ std::string NativeVideoFrameBuffer::storage_representation() const
     return "native";
 }
 
-bool NativeVideoFrameBuffer::is_d3d11() const
+bool NativeVideoFrameBuffer::has_texture_owner() const
 {
-    return _d3d11_device && _d3d11_texture;
+    return _texture_owner.context && _texture_owner.release;
 }
 
-ID3D11Device *NativeVideoFrameBuffer::d3d11_device() const
+uint32_t NativeVideoFrameBuffer::texture_array_index() const
 {
-    return _d3d11_device;
+    return _texture_array_index;
 }
 
-ID3D11Texture2D *NativeVideoFrameBuffer::d3d11_texture() const
+uint32_t NativeVideoFrameBuffer::texture_format() const
 {
-    return _d3d11_texture;
+    return _texture_format;
 }
 
-uint32_t NativeVideoFrameBuffer::d3d11_array_index() const
+RTCVideoFrameOwner NativeVideoFrameBuffer::take_texture_owner()
 {
-    return _d3d11_array_index;
+    auto owner = _texture_owner;
+    _texture_owner = {};
+    return owner;
 }
 
-uint32_t NativeVideoFrameBuffer::d3d11_format() const
+void NativeVideoFrameBuffer::ReleaseTextureOwner()
 {
-    return _d3d11_format;
-}
-
-const RTCVideoFrameLease &NativeVideoFrameBuffer::texture_lease() const
-{
-    return _texture_lease;
-}
-
-RTCVideoFrameLease NativeVideoFrameBuffer::take_texture_lease()
-{
-    auto lease = _texture_lease;
-    _texture_lease = {};
-    return lease;
-}
-
-void NativeVideoFrameBuffer::ReleaseD3D11()
-{
-    if (_texture_lease.context && _texture_lease.release)
+    if (_texture_owner.context && _texture_owner.release)
     {
-        _texture_lease.release(_texture_lease.context);
-        _texture_lease = {};
-    }
-
-    if (_d3d11_texture)
-    {
-        _d3d11_texture->Release();
-        _d3d11_texture = nullptr;
-    }
-
-    if (_d3d11_device)
-    {
-        _d3d11_device->Release();
-        _d3d11_device = nullptr;
+        _texture_owner.release(_texture_owner.context);
+        _texture_owner = {};
     }
 }
 
 void rtc_free_video_frame(IVideoFrame *frame)
 {
+    release_native_frame_owner(frame);
     delete frame;
+}
+
+void release_native_frame_owner(IVideoFrame *frame)
+{
+    if (frame && frame->buffer_type == RTCVideoFrameBufferTypeNative && frame->native_frame.texture_owner.release)
+    {
+        frame->native_frame.texture_owner.release(frame->native_frame.texture_owner.context);
+        frame->native_frame.texture_owner = {};
+    }
 }
 
 bool webrtc_video_frame_into_c_video_frame(const webrtc::VideoFrame &video_frame,
                                            IVideoFrame *out,
-                                           webrtc::scoped_refptr<webrtc::VideoFrameBuffer> *holder,
-                                           bool take_texture_lease)
+                                           webrtc::scoped_refptr<webrtc::VideoFrameBuffer> *holder)
 {
     if (!out || !holder || !video_frame.video_frame_buffer())
     {
@@ -209,23 +186,20 @@ bool webrtc_video_frame_into_c_video_frame(const webrtc::VideoFrame &video_frame
     {
         if (auto *native = dynamic_cast<NativeVideoFrameBuffer *>(buffer.get()))
         {
-            if (!native->is_d3d11())
+            if (!native->has_texture_owner())
             {
                 return false;
             }
 
             out->buffer_type = RTCVideoFrameBufferTypeNative;
             out->native_frame.kind = RTCNativeFrameKindD3D11Texture;
-            out->native_frame.device = native->d3d11_device();
-            out->native_frame.object = native->d3d11_texture();
-            out->native_frame.array_index = native->d3d11_array_index();
-            out->native_frame.format = native->d3d11_format();
+            out->native_frame.array_index = native->texture_array_index();
+            out->native_frame.format = native->texture_format();
             out->native_frame.width = out->width;
             out->native_frame.height = out->height;
             out->native_frame.timestamp_us = out->timestamp;
             out->native_frame.rtp_timestamp = out->rtp_timestamp;
-            out->native_frame.texture_lease =
-                take_texture_lease ? native->take_texture_lease() : native->texture_lease();
+            out->native_frame.texture_owner = native->take_texture_owner();
             return true;
         }
     }
@@ -241,7 +215,7 @@ bool webrtc_video_frame_into_c_video_frame(const webrtc::VideoFrame &video_frame
     return true;
 }
 
-std::optional<webrtc::VideoFrame> c_video_frame_into_webrtc_video_frame(const IVideoFrame *frame)
+std::optional<webrtc::VideoFrame> c_video_frame_into_webrtc_video_frame(IVideoFrame *frame)
 {
     if (!frame || frame->width == 0 || frame->height == 0)
     {
@@ -250,12 +224,13 @@ std::optional<webrtc::VideoFrame> c_video_frame_into_webrtc_video_frame(const IV
 
     if (frame->buffer_type == RTCVideoFrameBufferTypeNative)
     {
-        auto buffer = NativeVideoFrameBuffer::CreateD3D11(&frame->native_frame);
+        auto buffer = NativeVideoFrameBuffer::CreateNative(&frame->native_frame);
         if (!buffer)
         {
             return std::nullopt;
         }
 
+        frame->native_frame.texture_owner = {};
         return make_video_frame(buffer, *frame);
     }
 

@@ -4,10 +4,11 @@ mod node;
 mod session;
 mod transport;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Result, bail};
 use clap::Parser;
+use nictus::Nictus;
 use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{config::Config, node::Node};
@@ -61,11 +62,13 @@ async fn main() -> Result<()> {
         bail!("failed to initialize the Nictus SDK");
     }
 
+    let nictus = Arc::new(Nictus::new()?);
     let result = tokio::select! {
-        result = Node::run(config) => result,
+        result = Node::run(config, nictus.clone()) => result,
         _ = tokio::signal::ctrl_c() => Ok(()),
     };
 
+    drop(nictus);
     nictus::shutdown();
 
     result

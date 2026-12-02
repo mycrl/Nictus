@@ -2,23 +2,25 @@
 #![warn(missing_docs)]
 #![warn(unsafe_op_in_unsafe_fn)]
 
-//! Shared media frames and low-latency video encoding for D3D11 textures and
-//! system memory.
+//! Shared media frames and low-latency video encoding/decoding for D3D11
+//! textures and system memory.
 //!
-//! Hardware encoding accepts NV12 `ID3D11Texture2D` surfaces from `nictus-hal`.
-//! Each hardware [`VideoFrame`] holds a strong [`Arc`] reference to its texture.
-//! The encoder transfers a HAL texture lease into an FFmpeg `AVBufferRef`, so the
-//! texture remains alive until FFmpeg and the hardware encoder have consumed it.
+//! Hardware encoding accepts BGRA, RGBA, or NV12 [`Texture`] surfaces from
+//! `nictus-hal`. If a frame is still RGB, [`VideoEncoder::encode`] converts and
+//! scales it into a new NV12 texture on the same D3D11 device. The frame retains
+//! that texture through FFmpeg's `AVBufferRef` until the encoder releases it.
 //! Software encoding accepts a shared YUV420P byte buffer with explicit row
-//! strides. This crate never performs direct D3D11 COM operations.
+//! strides, or converts a D3D11 texture into I420 through `nictus-hal`. This
+//! crate never performs direct D3D11 COM operations.
 //!
-//! Runtime codec probing prefers NVIDIA NVENC, then Intel QSV, and finally a
-//! software FFmpeg fallback. The crate targets Windows.
+//! Runtime probing reports FFmpeg encoder availability without creating an
+//! encoder context. Hardware compatibility is validated when an encoder is
+//! opened on the shared `Graphics` device. The crate targets Windows.
 //!
 //! ```no_run
 //! use std::sync::Arc;
 //!
-//! use hal::{EncoderHardware, Texture};
+//! use hal::{Graphics, Texture};
 //! use nictus_codec::{
 //!     VideoCodecId,
 //!     VideoCodec,
@@ -33,7 +35,7 @@
 //!
 //! fn encode_one(
 //!     texture: Arc<Texture>,
-//!     hardware: EncoderHardware,
+//!     graphics: Arc<Graphics>,
 //! ) -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut encoder = VideoEncoder::new(VideoEncoderOptions {
 //!         codec: VideoCodec::Nvidia(VideoCodecType::Encoder(VideoCodecId::H264)),
@@ -43,7 +45,7 @@
 //!         bitrate: 12_000_000,
 //!         max_bitrate: 15_000_000,
 //!         min_bitrate: 6_000_000,
-//!     }, Some(hardware))?;
+//!     }, graphics)?;
 //!
 //!     let _accepted = encoder.encode(VideoFrame {
 //!         ty: VideoFrameType::Key,
@@ -84,7 +86,7 @@ use ffmpeg_sys_next::{
     av_frame_free, av_log_set_callback, av_packet_unref,
 };
 
-use hal::{EncoderHardware, HardwareBackend, HardwareError, Texture};
+use hal::Texture;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
@@ -112,12 +114,13 @@ pub enum VideoFrameType {
 
 /// Storage for one video frame.
 ///
-/// Hardware textures use NV12. Software frames use contiguous YUV420P/I420.
+/// Hardware textures use BGRA, RGBA, or NV12. Software frames use contiguous
+/// YUV420P/I420.
 #[derive(Clone)]
 pub enum VideoFramePayload {
-    /// An NV12 D3D11 texture.
+    /// A D3D11 texture that the encoder can consume directly or convert.
     D3D11Texture {
-        /// Strong reference to the NV12 texture.
+        /// Strong reference to the source texture.
         texture: Arc<Texture>,
         /// Texture-array slice containing the image.
         array_index: u32,
@@ -178,8 +181,8 @@ pub struct VideoFrame {
 impl VideoFrame {
     /// Creates a D3D11-backed frame.
     ///
-    /// The encoder validates that the texture is NV12 and has matching
-    /// dimensions when the frame is submitted.
+    /// The encoder accepts BGRA or RGBA at any size, or NV12 at the configured
+    /// output size.
     pub fn d3d11(
         ty: VideoFrameType,
         texture: Arc<Texture>,
@@ -246,8 +249,6 @@ pub struct AudioFrame {
 pub enum VideoCodecType {
     /// Encoding direction.
     Encoder(VideoCodecId),
-    /// Decoding direction.
-    Decoder(VideoCodecId),
 }
 
 /// One FFmpeg codec implementation and its hardware family.
@@ -262,7 +263,8 @@ pub enum VideoCodec {
 }
 
 impl VideoCodec {
-    /// Returns the fixed low-latency FFmpeg options for this implementation.
+    /// Returns fixed FFmpeg options for an encoder implementation.
+    ///
     ///
     /// ```
     /// use nictus_codec::{VideoCodec, VideoCodecId, VideoCodecType};
@@ -270,25 +272,15 @@ impl VideoCodec {
     /// let codec = VideoCodec::Nvidia(
     ///     VideoCodecType::Encoder(VideoCodecId::H264),
     /// );
-    /// let options = codec.codec_options();
+    /// let options = codec.encoder_options();
     ///
     /// assert!(
     ///     options
     ///         .iter()
     ///         .any(|(key, value)| *key == "preset" && *value == "p4")
     /// );
-    ///
-    /// let decoder = VideoCodec::Nvidia(
-    ///     VideoCodecType::Decoder(VideoCodecId::H264),
-    /// );
-    /// assert!(
-    ///     decoder
-    ///         .codec_options()
-    ///         .iter()
-    ///         .any(|(key, value)| *key == "flags" && *value == "low_delay")
-    /// );
     /// ```
-    pub fn codec_options(&self) -> &'static [(&'static str, &'static str)] {
+    pub fn encoder_options(&self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::Nvidia(VideoCodecType::Encoder(VideoCodecId::H264)) => &[
                 ("preset", "p4"),
@@ -339,22 +331,6 @@ impl VideoCodec {
                 ("tune", "zerolatency"),
             ],
             Self::Fallback(VideoCodecType::Encoder(VideoCodecId::AV1)) => &[("speed", "10")],
-            Self::Nvidia(VideoCodecType::Decoder(_)) => &[
-                ("flags", "low_delay"),
-                ("deint", "weave"),
-                ("surfaces", "4"),
-            ],
-            Self::Qsv(VideoCodecType::Decoder(_)) => &[
-                ("flags", "low_delay"),
-                ("async_depth", "1"),
-                ("gpu_copy", "on"),
-            ],
-            Self::Fallback(VideoCodecType::Decoder(VideoCodecId::H264)) => {
-                &[("flags", "low_delay"), ("skip_gray", "1")]
-            }
-            Self::Fallback(VideoCodecType::Decoder(VideoCodecId::AV1)) => {
-                &[("flags", "low_delay"), ("max_frame_delay", "1")]
-            }
         }
     }
 
@@ -394,30 +370,18 @@ impl VideoCodec {
     pub fn codec_name(&self) -> &'static str {
         match self {
             Self::Nvidia(ty) => match ty {
-                VideoCodecType::Decoder(id) => match id {
-                    VideoCodecId::AV1 => "av1_cuvid",
-                    VideoCodecId::H264 => "h264_cuvid",
-                },
                 VideoCodecType::Encoder(id) => match id {
                     VideoCodecId::AV1 => "av1_nvenc",
                     VideoCodecId::H264 => "h264_nvenc",
                 },
             },
             Self::Qsv(ty) => match ty {
-                VideoCodecType::Decoder(id) => match id {
-                    VideoCodecId::AV1 => "av1_qsv",
-                    VideoCodecId::H264 => "h264_qsv",
-                },
                 VideoCodecType::Encoder(id) => match id {
                     VideoCodecId::AV1 => "av1_qsv",
                     VideoCodecId::H264 => "h264_qsv",
                 },
             },
             Self::Fallback(ty) => match ty {
-                VideoCodecType::Decoder(id) => match id {
-                    VideoCodecId::AV1 => "libdav1d",
-                    VideoCodecId::H264 => "h264",
-                },
                 VideoCodecType::Encoder(id) => match id {
                     VideoCodecId::AV1 => "librav1e",
                     VideoCodecId::H264 => "libx264",
@@ -429,49 +393,58 @@ impl VideoCodec {
 
 /// Probes FFmpeg encoder implementations available on the current machine.
 ///
-/// Each candidate is checked by resolving its FFmpeg encoder, opening a
-/// minimally configured codec context, and releasing it immediately. The probe
-/// prefers NVIDIA NVENC, then Intel QSV, and finally software encoding.
+/// Implementations are returned in preference order: NVIDIA, Intel QSV, then
+/// software fallback. Each candidate is actually opened with the supplied
+/// `Graphics` device and a standard probe configuration, so registered encoders
+/// without usable hardware are excluded.
 ///
 /// ```no_run
 /// use nictus_codec::{RuntimeCodecProbe, VideoCodecId, VideoCodecType};
+/// use std::sync::Arc;
+/// use hal::Graphics;
 ///
-/// let codecs = RuntimeCodecProbe::probe(
+/// let graphics = Arc::new(Graphics::new()?);
+/// let probe = RuntimeCodecProbe::new(graphics);
+/// let codecs = probe.probe(
 ///     VideoCodecType::Encoder(VideoCodecId::H264),
 /// );
 ///
 /// assert!(!codecs.is_empty());
 /// ```
-pub struct RuntimeCodecProbe;
+pub struct RuntimeCodecProbe {
+    graphics: Arc<hal::Graphics>,
+}
+
+type ProbeCache = Mutex<HashMap<(VideoCodecType, usize), Vec<VideoCodec>>>;
+
+static PROBE_CACHE: OnceLock<ProbeCache> = OnceLock::new();
 
 impl RuntimeCodecProbe {
-    /// Returns the usable implementations for one codec direction.
-    pub fn probe(ty: VideoCodecType) -> Vec<VideoCodec> {
-        static CACHE: OnceLock<Mutex<HashMap<VideoCodecType, Vec<VideoCodec>>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(codecs) = cache.lock().get(&ty) {
+    /// Creates a probe bound to one shared graphics device.
+    pub fn new(graphics: Arc<hal::Graphics>) -> Self {
+        Self { graphics }
+    }
+
+    /// Returns the usable encoder implementations for one codec direction.
+    pub fn probe(&self, ty: VideoCodecType) -> Vec<VideoCodec> {
+        let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (ty, Arc::as_ptr(&self.graphics) as usize);
+        if let Some(codecs) = cache.lock().get(&key) {
             return codecs.clone();
         }
 
-        let codecs = Self::probe_uncached(ty);
-        cache.lock().insert(ty, codecs.clone());
+        let codecs = self.probe_uncached(ty);
+        cache.lock().insert(key, codecs.clone());
         codecs
     }
 
-    fn probe_uncached(ty: VideoCodecType) -> Vec<VideoCodec> {
-        if matches!(ty, VideoCodecType::Decoder(_)) {
-            return Vec::new();
-        }
-
+    fn probe_uncached(&self, ty: VideoCodecType) -> Vec<VideoCodec> {
         let mut codecs = Vec::with_capacity(3);
         for codec in [
             VideoCodec::Nvidia(ty),
             VideoCodec::Qsv(ty),
             VideoCodec::Fallback(ty),
         ] {
-            let Ok(hardware) = Self::create_hardware(codec) else {
-                continue;
-            };
             let options = VideoEncoderOptions {
                 codec,
                 width: 1280,
@@ -481,20 +454,13 @@ impl RuntimeCodecProbe {
                 max_bitrate: 3_000_000,
                 min_bitrate: 1_000_000,
             };
-            if encoder::EncoderContext::open(&options, hardware).is_ok() {
+
+            if VideoEncoder::new(options, self.graphics.clone()).is_ok() {
                 codecs.push(codec);
             }
         }
 
         codecs
-    }
-
-    fn create_hardware(codec: VideoCodec) -> Result<Option<EncoderHardware>, HardwareError> {
-        match codec {
-            VideoCodec::Nvidia(_) => EncoderHardware::new(HardwareBackend::Nvidia).map(Some),
-            VideoCodec::Qsv(_) => EncoderHardware::new(HardwareBackend::Intel).map(Some),
-            VideoCodec::Fallback(_) => Ok(None),
-        }
     }
 }
 
@@ -716,7 +682,7 @@ mod logger {
 /// Routes FFmpeg log messages through the `tracing` `codec` target.
 ///
 /// FFmpeg stores this callback process-wide, so installation affects every
-/// encoder, decoder, and probe context in the current process. Call this once
+/// encoder and probe context in the current process. Call this once
 /// during runtime initialization, before codec work that may emit diagnostics.
 /// Installing the callback again simply replaces the active FFmpeg logger.
 ///

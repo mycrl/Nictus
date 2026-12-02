@@ -14,8 +14,7 @@ pub use self::{
         AudioSink, list_audio_devices,
     },
     video::{
-        Capture, CaptureOptions, CaptureOutput, CapturedFrame, CapturedPixelFormat, FrameSink,
-        MonitorId, MonitorInfo, ScalingMode, VideoOutput, list_monitors,
+        Capture, CaptureOptions, CapturedFrame, FrameSink, MonitorId, MonitorInfo, list_monitors,
     },
 };
 
@@ -69,10 +68,6 @@ pub enum CaptureError {
     /// A one-shot snapshot could not copy the display.
     #[error("snapshot failed: {0}")]
     Snapshot(String),
-
-    /// GPU video conversion failed.
-    #[error("video conversion failed: {0}")]
-    Conversion(String),
 }
 
 /// Result type used by this crate.
@@ -117,7 +112,7 @@ pub struct Snapshot {
 /// included, and this path must not be used for continuous capture.
 ///
 /// ```no_run
-/// use capture::{list_monitors, snapshot};
+/// use nictus_capture::{list_monitors, snapshot};
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let monitor = list_monitors()?.into_iter().next().ok_or("no monitor")?;

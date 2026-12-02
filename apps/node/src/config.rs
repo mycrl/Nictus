@@ -2,13 +2,12 @@ use std::{fs, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use nictus::{
-    gateway::VideoCodec,
-    streaming::{
-        VideoResolution,
-        codec::{
-            VideoCodec as VideoCodecImplementation, VideoCodecCatalog, VideoCodecId, VideoCodecType,
-        },
+    codec::{
+        VideoCodec as VideoCodecImplementation, VideoCodecCatalog, VideoCodecId, VideoCodecType,
     },
+    gateway::VideoCodec,
+    hal::Graphics,
+    streaming::VideoResolution,
 };
 
 use serde::Deserialize;
@@ -174,7 +173,11 @@ impl Streaming {
     }
 
     /// Resolves the configured encoder for one codec.
-    pub fn encoder(&self, codec: VideoCodec) -> Result<Option<VideoCodecImplementation>> {
+    pub fn encoder(
+        &self,
+        codec: VideoCodec,
+        graphics: &Arc<Graphics>,
+    ) -> Result<Option<VideoCodecImplementation>> {
         if !self.codec_enabled(codec) {
             bail!("codec {codec:?} is disabled in streaming.codecs");
         }
@@ -184,7 +187,7 @@ impl Streaming {
         };
         let codec_id = Self::codec_id(codec);
 
-        VideoCodecCatalog::encoder_implementations(codec_id)
+        VideoCodecCatalog::encoder_implementations(codec_id, graphics)
             .into_iter()
             .find(|implementation| {
                 implementation.ty() == VideoCodecType::Encoder(codec_id)
@@ -194,14 +197,14 @@ impl Streaming {
             .ok_or_else(|| anyhow::anyhow!("unsupported encoder `{name}` for {codec:?}"))
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self, graphics: &Arc<Graphics>) -> Result<()> {
         if self.codecs.is_empty() {
             bail!("streaming.codecs must not be empty");
         }
 
         for codec in &self.codecs {
             let id = Self::codec_id(*codec);
-            let implementations = VideoCodecCatalog::encoder_implementations(id);
+            let implementations = VideoCodecCatalog::encoder_implementations(id, graphics);
             if implementations.is_empty() {
                 bail!("streaming.codecs contains unavailable codec {codec:?}");
             }
@@ -343,8 +346,6 @@ impl Config {
             {
                 bail!("capture.frame-rates must be between 1 and 1000");
             }
-
-            config.streaming.validate()?;
         }
 
         Ok(config.into())

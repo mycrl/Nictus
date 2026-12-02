@@ -1,27 +1,142 @@
+//! Concrete Nictus codec implementations and codec discovery.
+
 use std::{collections::HashMap, sync::Arc, task::Poll};
 
 use anyhow::{Result, anyhow};
-use codec::{VideoCodec, VideoEncoder, VideoEncoderOptions, VideoFrame, VideoFrameType};
-use hal::{EncoderHardware, HardwareBackend};
-
-use super::{
-    IBridgeError, ICodecSupport, IEncodedImage, IEncoderInfo, IRateControlParameters,
+use hal::Graphics;
+use streaming::codec::{
+    ICodecError, ICodecSupport, IEncodedImage, IEncoderInfo, IRateControlParameters,
     ISdpVideoFormat, IVideoCodecSettings, IVideoEncoder, IVideoEncoderFactory,
-    IVideoEncoderOptions, VideoCodecId,
+    IVideoEncoderOptions,
 };
 
-pub(super) struct INictusVideoEncoderFactory {
-    codec: VideoCodec,
-    codec_id: VideoCodecId,
+pub use ::codec::{
+    AudioFrame, RuntimeCodecProbe, VideoCodec, VideoCodecId, VideoCodecType, VideoEncoder,
+    VideoEncoderError, VideoEncoderOptions, VideoFrame, VideoFramePayload, VideoFrameType,
+    remove_log_handler, set_log_handler,
+};
+
+fn encoder_error(error: VideoEncoderError) -> anyhow::Error {
+    let category = match error {
+        VideoEncoderError::CodecNotFound
+        | VideoEncoderError::InvalidCodec
+        | VideoEncoderError::UnsupportedFrame
+        | VideoEncoderError::FrameKindMismatch
+        | VideoEncoderError::UnsupportedTextureFormat => {
+            ICodecError::Unsupported("video encoder does not support this input")
+        }
+        VideoEncoderError::InvalidDimensions
+        | VideoEncoderError::InvalidFrameRate
+        | VideoEncoderError::InvalidBitrate
+        | VideoEncoderError::InvalidSoftwareFrame
+        | VideoEncoderError::TextureSizeMismatch
+        | VideoEncoderError::TextureDeviceMismatch => {
+            ICodecError::InvalidArgument("video encoder configuration is invalid")
+        }
+        VideoEncoderError::CreateHardwareDevice
+        | VideoEncoderError::InitHardwareDevice
+        | VideoEncoderError::CreateHardwareFrames
+        | VideoEncoderError::InitHardwareFrames
+        | VideoEncoderError::CreateQsvDevice
+        | VideoEncoderError::CreateQsvFrames
+        | VideoEncoderError::CreateContext
+        | VideoEncoderError::CreatePacket
+        | VideoEncoderError::CreateFrame
+        | VideoEncoderError::ReferenceHardwareFrames
+        | VideoEncoderError::CreateFrameBuffer
+        | VideoEncoderError::TextureConversionFailed => {
+            ICodecError::ResourceExhausted("video encoder resource allocation failed")
+        }
+        _ => ICodecError::Internal("video encoder operation failed"),
+    };
+
+    anyhow!(category)
 }
 
-impl INictusVideoEncoderFactory {
-    pub(super) fn new(codec: VideoCodec, codec_id: VideoCodecId) -> Self {
-        Self { codec, codec_id }
+/// One video codec with an available encoder implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoCodecInfo {
+    /// Codec identity.
+    pub id: VideoCodecId,
+    /// SDP format name.
+    pub sdp_name: &'static str,
+    /// Whether an encoder backend is available.
+    pub encoder_available: bool,
+    /// Whether the encoder backend uses hardware acceleration.
+    pub encoder_hardware: bool,
+}
+
+/// Codec discovery for the current machine and Graphics device.
+pub struct VideoCodecCatalog;
+
+impl VideoCodecCatalog {
+    /// Returns every codec with an encoder available on `graphics`.
+    pub fn available(graphics: &Arc<Graphics>) -> Vec<VideoCodecInfo> {
+        [VideoCodecId::H264, VideoCodecId::AV1]
+            .into_iter()
+            .filter_map(|id| {
+                let encoders = Self::encoder_implementations(id, graphics);
+                (!encoders.is_empty()).then(|| VideoCodecInfo {
+                    id,
+                    sdp_name: match id {
+                        VideoCodecId::AV1 => "AV1",
+                        VideoCodecId::H264 => "H264",
+                    },
+                    encoder_available: true,
+                    encoder_hardware: encoders
+                        .iter()
+                        .any(|codec| !matches!(codec, VideoCodec::Fallback(_))),
+                })
+            })
+            .collect()
+    }
+
+    /// Returns encoder implementations available for `id`.
+    pub fn encoder_implementations(id: VideoCodecId, graphics: &Arc<Graphics>) -> Vec<VideoCodec> {
+        RuntimeCodecProbe::new(graphics.clone()).probe(VideoCodecType::Encoder(id))
+    }
+
+    /// Returns decoder implementations available for `id`.
+    ///
+    /// The streaming layer retains decoder interfaces, but this SDK does not
+    /// install a concrete decoder implementation yet.
+    pub fn decoder_implementations(_id: VideoCodecId) -> Vec<VideoCodec> {
+        Vec::new()
+    }
+
+    /// Returns the first codec with an encoder available.
+    pub fn default_encoder(graphics: &Arc<Graphics>) -> Option<VideoCodecId> {
+        let codecs = Self::available(graphics);
+        codecs
+            .iter()
+            .find(|codec| codec.encoder_hardware)
+            .or_else(|| codecs.first())
+            .map(|codec| codec.id)
+    }
+
+    /// Returns the first codec with a decoder available.
+    pub fn default_decoder() -> Option<VideoCodecId> {
+        None
     }
 }
 
-impl IVideoEncoderFactory for INictusVideoEncoderFactory {
+pub(crate) struct NictusVideoEncoderFactory {
+    codec: VideoCodec,
+    codec_id: VideoCodecId,
+    graphics: Arc<Graphics>,
+}
+
+impl NictusVideoEncoderFactory {
+    pub(crate) fn new(codec: VideoCodec, codec_id: VideoCodecId, graphics: Arc<Graphics>) -> Self {
+        Self {
+            codec,
+            codec_id,
+            graphics,
+        }
+    }
+}
+
+impl IVideoEncoderFactory for NictusVideoEncoderFactory {
     fn get_supported_formats(&self) -> Vec<ISdpVideoFormat> {
         vec![self.codec_id.into()]
     }
@@ -41,38 +156,41 @@ impl IVideoEncoderFactory for INictusVideoEncoderFactory {
 
     fn create(&self, format: &ISdpVideoFormat) -> Result<Box<dyn IVideoEncoder>> {
         if format.codec_id != self.codec_id {
-            return Err(anyhow!(IBridgeError::Unsupported(
+            return Err(anyhow!(ICodecError::Unsupported(
                 "requested encoder codec does not match this factory"
             )));
         }
 
-        Ok(Box::new(INictusVideoEncoder::new(
+        Ok(Box::new(NictusVideoEncoder::new(
             self.codec,
             self.codec_id,
+            self.graphics.clone(),
         )))
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-struct IFrameMetadata {
+struct FrameMetadata {
     rtp_timestamp: u32,
     capture_timestamp_us: i64,
 }
 
-struct INictusVideoEncoder {
+struct NictusVideoEncoder {
     codec: VideoCodec,
     codec_id: VideoCodecId,
+    graphics: Arc<Graphics>,
     settings: Option<IVideoCodecSettings>,
     encoder: Option<VideoEncoder>,
-    pending_metadata: HashMap<i64, IFrameMetadata>,
-    last_metadata: Option<IFrameMetadata>,
+    pending_metadata: HashMap<i64, FrameMetadata>,
+    last_metadata: Option<FrameMetadata>,
 }
 
-impl INictusVideoEncoder {
-    fn new(codec: VideoCodec, codec_id: VideoCodecId) -> Self {
+impl NictusVideoEncoder {
+    fn new(codec: VideoCodec, codec_id: VideoCodecId, graphics: Arc<Graphics>) -> Self {
         Self {
             codec,
             codec_id,
+            graphics,
             settings: None,
             encoder: None,
             pending_metadata: HashMap::new(),
@@ -80,22 +198,13 @@ impl INictusVideoEncoder {
         }
     }
 
-    fn create_hardware(&self) -> Result<Option<EncoderHardware>> {
-        Ok(match self.codec {
-            VideoCodec::Nvidia(_) => Some(EncoderHardware::new(HardwareBackend::Nvidia)?),
-            VideoCodec::Qsv(_) => Some(EncoderHardware::new(HardwareBackend::Intel)?),
-            VideoCodec::Fallback(_) => None,
-        })
-    }
-
     fn create_backend(&self, settings: IVideoCodecSettings) -> Result<VideoEncoder> {
         let fps = settings.max_framerate.clamp(1, u32::from(u8::MAX)) as u8;
         let min_bitrate = settings.min_bitrate.max(1);
         let max_bitrate = settings.max_bitrate.max(min_bitrate);
         let bitrate = settings.start_bitrate.clamp(min_bitrate, max_bitrate);
-        let hardware = self.create_hardware()?;
 
-        Ok(VideoEncoder::new(
+        VideoEncoder::new(
             VideoEncoderOptions {
                 codec: self.codec,
                 width: u32::from(settings.width),
@@ -105,12 +214,13 @@ impl INictusVideoEncoder {
                 max_bitrate,
                 min_bitrate,
             },
-            hardware,
-        )?)
+            self.graphics.clone(),
+        )
+        .map_err(encoder_error)
     }
 }
 
-impl IVideoEncoder for INictusVideoEncoder {
+impl IVideoEncoder for NictusVideoEncoder {
     fn get_encoder_info(&self) -> IEncoderInfo {
         let hardware = !matches!(self.codec, VideoCodec::Fallback(_));
 
@@ -129,20 +239,19 @@ impl IVideoEncoder for INictusVideoEncoder {
         _options: IVideoEncoderOptions,
     ) -> Result<()> {
         if settings.ty != self.codec_id {
-            return Err(anyhow!(IBridgeError::InvalidArgument(
+            return Err(anyhow!(ICodecError::InvalidArgument(
                 "encoder settings use a different codec"
             )));
         }
 
         if settings.width == 0 || settings.height == 0 || settings.max_framerate == 0 {
-            return Err(anyhow!(IBridgeError::InvalidArgument(
+            return Err(anyhow!(ICodecError::InvalidArgument(
                 "encoder dimensions and frame rate must be non-zero"
             )));
         }
 
-        let encoder = self.create_backend(settings)?;
+        self.encoder = Some(self.create_backend(settings)?);
         self.settings = Some(settings);
-        self.encoder = Some(encoder);
         self.pending_metadata.clear();
         self.last_metadata = None;
 
@@ -151,13 +260,13 @@ impl IVideoEncoder for INictusVideoEncoder {
 
     fn encode(&mut self, mut frame: VideoFrame, types: &[VideoFrameType]) -> Result<()> {
         if self.settings.is_none() {
-            return Err(anyhow!(IBridgeError::InvalidArgument(
+            return Err(anyhow!(ICodecError::InvalidArgument(
                 "encoder must be initialized before encoding"
             )));
         }
 
         let encoder = self.encoder.as_mut().ok_or_else(|| {
-            anyhow!(IBridgeError::InvalidArgument(
+            anyhow!(ICodecError::InvalidArgument(
                 "encoder must be initialized before encoding"
             ))
         })?;
@@ -168,14 +277,13 @@ impl IVideoEncoder for INictusVideoEncoder {
             frame.ty = VideoFrameType::Delta;
         }
 
-        let metadata = IFrameMetadata {
+        let metadata = FrameMetadata {
             rtp_timestamp: frame.rtp_timestamp,
             capture_timestamp_us: frame.timestamp_us.min(i64::MAX as u64) as i64,
         };
 
         let pts = (u128::from(frame.timestamp_us) * 90 / 1000).min(i64::MAX as u128) as i64;
-        let _ = encoder.encode(frame)?;
-
+        let _ = encoder.encode(frame).map_err(encoder_error)?;
         self.pending_metadata.insert(pts, metadata);
         self.last_metadata = Some(metadata);
 
@@ -187,7 +295,7 @@ impl IVideoEncoder for INictusVideoEncoder {
             return Ok(None);
         };
 
-        let packet = match encoder.next_packet()? {
+        let packet = match encoder.next_packet().map_err(encoder_error)? {
             Poll::Ready(packet) => packet,
             Poll::Pending => return Ok(None),
         };
@@ -197,7 +305,7 @@ impl IVideoEncoder for INictusVideoEncoder {
             .pending_metadata
             .remove(&packet.pts())
             .or(self.last_metadata)
-            .unwrap_or(IFrameMetadata {
+            .unwrap_or(FrameMetadata {
                 rtp_timestamp: 0,
                 capture_timestamp_us: 0,
             });
@@ -236,7 +344,6 @@ impl IVideoEncoder for INictusVideoEncoder {
 
         let min_bitrate = settings.min_bitrate.max(1);
         let max_bitrate = settings.max_bitrate.max(min_bitrate);
-        // WebRTC suggestions stay authoritative inside the configured bounds.
         let bitrate = bitrate.clamp(min_bitrate, max_bitrate);
 
         settings.start_bitrate = bitrate;
@@ -244,7 +351,9 @@ impl IVideoEncoder for INictusVideoEncoder {
         self.settings = Some(settings);
 
         if let Some(encoder) = self.encoder.as_mut() {
-            encoder.set_rates(bitrate, max_bitrate, fps)?;
+            encoder
+                .set_rates(bitrate, max_bitrate, fps)
+                .map_err(encoder_error)?;
         }
 
         let _ = parameters.bandwidth;

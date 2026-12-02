@@ -16,18 +16,17 @@ use std::{
 
 use capture::{
     AudioCapture, AudioCaptureOptions, AudioFrame as CapturedAudioFrame, AudioSink, Capture,
-    CaptureOptions, CaptureOutput, CapturedFrame, CapturedPixelFormat, FrameSink, MonitorInfo,
-    ScalingMode, VideoOutput,
+    CaptureOptions, CapturedFrame, FrameSink, MonitorInfo,
 };
 
-use codec::{AudioFrame, VideoFrame, VideoFrameType};
 use gateway::{RTCSessionDescription as GatewayDescription, Session, Signal};
+use hal::Graphics;
 use input::{Input, InputMessage};
 use interop::{IntoGateway, IntoStreaming};
 use parking_lot::Mutex;
 use streaming::{
     channel::{RTCDataChannel, Sink, SinkListener},
-    codec::{VideoCodec as EncoderImplementation, VideoCodecConfig, VideoCodecType},
+    codec::RTCVideoCodecFactories,
     connection::{RTCBitrateSettings, RTCConfigurationBuilder, RTCFieldTrials, RTCPeerConnection},
     cxx::PeerConnectionState,
     description::RTCIceCandidate,
@@ -36,6 +35,11 @@ use streaming::{
         AudioTrack, MediaStreamError as TrackError, MediaStreamTrack, VideoSenderParameters,
         VideoTrack,
     },
+};
+
+use crate::codec::{
+    AudioFrame, NictusVideoEncoderFactory, VideoCodec as EncoderImplementation, VideoCodecCatalog,
+    VideoCodecId, VideoCodecType, VideoFrame, VideoFrameType,
 };
 
 const INPUT_CHANNEL: &str = "input";
@@ -49,6 +53,10 @@ pub enum MediaSessionError {
     /// The selected display could not be used for capture.
     #[error("capture failed: {0}")]
     Capture(#[from] capture::CaptureError),
+
+    /// The shared D3D11 graphics device could not be created or used.
+    #[error("graphics failed: {0}")]
+    Graphics(#[from] hal::GraphicsError),
 
     /// System-audio capture could not be created or started.
     #[error("system-audio capture failed: {0}")]
@@ -105,6 +113,10 @@ pub enum MediaSessionError {
     /// The selected encoder implementation does not match the session codec.
     #[error("encoder implementation does not match the session codec")]
     InvalidEncoderImplementation,
+
+    /// Capture-backed video requires a hardware encoder for D3D11 textures.
+    #[error("capture-backed video requires a hardware encoder")]
+    HardwareEncoderRequired,
 
     /// A remote description has already been applied.
     #[error("a remote description is already active")]
@@ -188,6 +200,30 @@ impl MediaSessionConfig {
             implementation.ty() != VideoCodecType::Encoder(session.settings.codec.into_streaming())
         }) {
             return Err(MediaSessionError::InvalidEncoderImplementation);
+        }
+
+        Ok(())
+    }
+
+    fn select_hardware_encoder(
+        &mut self,
+        codec: VideoCodecId,
+        graphics: &Arc<Graphics>,
+    ) -> Result<()> {
+        if let Some(implementation) = self.encoder_implementation {
+            if matches!(implementation, EncoderImplementation::Fallback(_)) {
+                return Err(MediaSessionError::HardwareEncoderRequired);
+            }
+
+            return Ok(());
+        }
+
+        self.encoder_implementation = VideoCodecCatalog::encoder_implementations(codec, graphics)
+            .into_iter()
+            .find(|implementation| !matches!(implementation, EncoderImplementation::Fallback(_)));
+
+        if self.encoder_implementation.is_none() {
+            return Err(MediaSessionError::HardwareEncoderRequired);
         }
 
         Ok(())
@@ -372,6 +408,7 @@ struct MediaSessionObserver {
 
 struct MediaSessionCaptureStartup {
     config: MediaSessionConfig,
+    graphics: Arc<Graphics>,
     video: gateway::VideoSettings,
     video_track: Arc<MediaStreamTrack<VideoTrack>>,
     audio_track: Option<Arc<MediaStreamTrack<AudioTrack>>>,
@@ -414,6 +451,7 @@ impl MediaSessionCaptureController {
 
         let screen_capture = match start_screen_capture(
             startup.config.monitor.clone(),
+            startup.graphics,
             &startup.config,
             &startup.video,
             startup.video_track,
@@ -595,12 +633,7 @@ impl FrameSink for MediaSessionVideoSink {
             return;
         }
 
-        let Some(texture) = frame.texture_arc() else {
-            self.fail("capture produced a frame without a retained D3D11 texture");
-
-            return;
-        };
-
+        let texture = frame.texture().clone();
         let now_us = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_micros() as i64)
@@ -624,7 +657,7 @@ impl FrameSink for MediaSessionVideoSink {
         );
 
         if !self.track.add_frame(&video) {
-            self.fail("WebRTC rejected the converted D3D11 video frame");
+            self.fail("WebRTC rejected the D3D11 video frame");
         }
     }
 }
@@ -653,6 +686,7 @@ fn start_audio_capture(
 
 fn start_screen_capture(
     monitor: MonitorInfo,
+    graphics: Arc<Graphics>,
     config: &MediaSessionConfig,
     video: &gateway::VideoSettings,
     track: Arc<MediaStreamTrack<VideoTrack>>,
@@ -661,6 +695,7 @@ fn start_screen_capture(
 ) -> Result<Capture> {
     let mut capture = Capture::new_with_options(
         monitor.id,
+        graphics,
         MediaSessionVideoSink {
             track,
             origin_us: Mutex::new(None),
@@ -672,13 +707,6 @@ fn start_screen_capture(
             output_fps: f64::from(video.fps),
             cursor: config.cursor,
             draw_border: config.draw_border,
-            output: CaptureOutput::Converted(VideoOutput {
-                width: video.resolution.width,
-                height: video.resolution.height,
-                format: CapturedPixelFormat::Nv12,
-                scaling: ScalingMode::Stretch,
-                shared: true,
-            }),
         },
     )?;
 
@@ -717,13 +745,14 @@ fn start_screen_capture(
 ///
 /// # async fn run(session: Session) -> Result<(), MediaSessionError> {
 /// nictus::initialize();
+/// let nictus = Nictus::new()?;
 /// let monitor = capture::list_monitors()
 ///     .map_err(MediaSessionError::Capture)?
 ///     .into_iter()
 ///     .next()
 ///     .ok_or(MediaSessionError::NoDisplay)?;
 /// let mut media_session =
-///     Nictus::create_media_session(MediaSessionConfig::new(monitor), session, Signaling).await?;
+///     nictus.create_media_session(MediaSessionConfig::new(monitor), session, Signaling).await?;
 /// // Call `media_session.start().await?` instead when this side is the offerer.
 /// // Forward every gateway input signal to the SDK:
 /// // for each signal received from the gateway input:
@@ -733,13 +762,17 @@ fn start_screen_capture(
 /// # }
 /// ```
 pub async fn create_media_session<H>(
-    config: MediaSessionConfig,
+    mut config: MediaSessionConfig,
     session: Session,
     signaling: H,
+    graphics: Arc<Graphics>,
 ) -> Result<MediaSession>
 where
     H: MediaSessionSignaling + 'static,
 {
+    config.validate(&session)?;
+    config.select_hardware_encoder(session.settings.codec.into_streaming(), &graphics)?;
+
     let signaling: Arc<dyn MediaSessionSignaling> = Arc::new(signaling);
     let input = config
         .input_enabled
@@ -762,6 +795,7 @@ where
     let encoder_implementation = config.encoder_implementation;
     let media_active = Arc::new(AtomicBool::new(false));
     let capture = MediaSessionCaptureController::new(MediaSessionCaptureStartup {
+        graphics: graphics.clone(),
         video: session.settings.clone(),
         config,
         video_track: video_track.clone(),
@@ -787,16 +821,24 @@ where
         )
         .set_ice_candidate_pool_size(ice_candidate_pool_size)
         .set_pacer_burst_interval_ms(pacer_burst_interval_ms);
+
     if let Some(field_trials) = field_trials {
         rtc_configuration = rtc_configuration.set_field_trials(field_trials);
     }
 
     let rtc = rtc_configuration.build();
+    let encoder_factory = encoder_implementation.map(|codec| {
+        Box::new(NictusVideoEncoderFactory::new(
+            codec,
+            session.settings.codec.into_streaming(),
+            graphics.clone(),
+        )) as Box<dyn streaming::codec::IVideoEncoderFactory>
+    });
+
     let peer = RTCPeerConnection::new(
         &rtc,
-        VideoCodecConfig {
-            encoder: Some(session.settings.codec.into_streaming()),
-            encoder_implementation,
+        RTCVideoCodecFactories {
+            encoder: encoder_factory,
             decoder: None,
         },
         observer,

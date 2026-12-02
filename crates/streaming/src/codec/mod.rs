@@ -1,15 +1,15 @@
-//! Video codec selection and the Rust implementation of WebRTC's codec
-//! interfaces.
+//! WebRTC codec abstractions and their C ABI bridge.
 //!
-//! Rust owns encoder and decoder state. C++ exposes thin adapters that forward
-//! WebRTC calls through the C ABI in [`crate::cxx`]. The adapters retain
-//! WebRTC's lifecycle and rate-control behavior while encoded and decoded
-//! media are produced by the `nictus-codec` crate.
+//! This module owns the encoder/decoder interfaces and WebRTC bridge only.
+//! Concrete implementations such as the FFmpeg codec adapter are supplied by
+//! the caller through [`RTCVideoCodecFactories`].
+
+mod bridge;
 
 use std::{ffi::c_char, ptr, slice, sync::Arc};
 
 use anyhow::{Result, anyhow};
-use codec::{RuntimeCodecProbe, VideoFrame, VideoFrameType};
+use codec::{VideoFrame, VideoFrameType};
 
 use crate::cxx::{
     ICodecEncodedImage, ICodecEncoderInfo, ICodecImplementationNameCapacity,
@@ -21,110 +21,47 @@ use crate::cxx::{
     ICodecVideoFrameTypeKey,
 };
 
-pub use codec::{VideoCodec, VideoCodecId, VideoCodecType};
-
-mod bridge;
-mod decoder;
-mod encoder;
+pub use codec::VideoCodecId;
 
 pub(crate) use bridge::{IDecoderFactoryHandle, IEncoderFactoryHandle};
 
-/// One video codec this build can encode and/or decode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VideoCodecInfo {
-    /// Codec identity.
-    pub id: VideoCodecId,
-    /// SDP format name.
-    pub sdp_name: &'static str,
-    /// Whether an encoder backend is available.
-    pub encoder_available: bool,
-    /// Whether a decoder backend is available.
-    pub decoder_available: bool,
-    /// Whether the encoder backend uses hardware acceleration.
-    pub encoder_hardware: bool,
-    /// Whether the decoder backend uses hardware acceleration.
-    pub decoder_hardware: bool,
-}
-
-/// Encoder and decoder codec selection for one peer connection.
+/// Concrete codec factories supplied to one peer connection.
 ///
-/// `None` leaves that video direction unavailable. A selected codec uses the
-/// Rust implementation when a suitable backend is available.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct VideoCodecConfig {
-    /// Codec identity used to encode outgoing video.
-    pub encoder: Option<VideoCodecId>,
-    /// Exact encoder implementation. `None` selects the first available
-    /// implementation for [`Self::encoder`].
-    pub encoder_implementation: Option<VideoCodec>,
-    /// Codec used to decode incoming video.
-    pub decoder: Option<VideoCodecId>,
+/// Streaming owns only the WebRTC-facing interfaces and bridges. The caller
+/// chooses and constructs the concrete implementations.
+#[derive(Default)]
+pub struct RTCVideoCodecFactories {
+    /// Encoder factory, or `None` when outgoing video is disabled.
+    pub encoder: Option<Box<dyn IVideoEncoderFactory>>,
+    /// Decoder factory, or `None` when incoming video is disabled.
+    pub decoder: Option<Box<dyn IVideoDecoderFactory>>,
 }
 
-impl VideoCodecConfig {
-    /// Selects `codec` for both directions.
-    pub fn symmetric(codec: VideoCodecId) -> Self {
-        Self {
-            encoder: Some(codec),
-            encoder_implementation: None,
-            decoder: Some(codec),
-        }
-    }
+/// Error classification shared between streaming and concrete codec adapters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ICodecError {
+    /// The caller supplied invalid arguments or an invalid state.
+    InvalidArgument(&'static str),
+    /// The requested codec or frame format is unsupported.
+    Unsupported(&'static str),
+    /// A required native resource could not be allocated.
+    ResourceExhausted(&'static str),
+    /// The implementation failed internally.
+    Internal(&'static str),
 }
 
-impl VideoCodecInfo {
-    fn new(id: VideoCodecId, implementations: &[VideoCodec]) -> Self {
-        Self {
-            id,
-            sdp_name: ISdpVideoFormat::new(id).name(),
-            encoder_available: !implementations.is_empty(),
-            decoder_available: false,
-            encoder_hardware: implementations
-                .iter()
-                .any(|codec| !matches!(codec, VideoCodec::Fallback(_))),
-            decoder_hardware: false,
-        }
+impl std::fmt::Display for ICodecError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidArgument(message)
+            | Self::Unsupported(message)
+            | Self::ResourceExhausted(message)
+            | Self::Internal(message) => message,
+        })
     }
 }
 
-/// Codec discovery for the current machine.
-pub struct VideoCodecCatalog;
-
-impl VideoCodecCatalog {
-    /// Returns every video codec with an encoder backend available in this
-    /// build.
-    pub fn available() -> Vec<VideoCodecInfo> {
-        [VideoCodecId::H264, VideoCodecId::AV1]
-            .into_iter()
-            .filter_map(|id| {
-                let implementations = Self::encoder_implementations(id);
-                (!implementations.is_empty()).then(|| VideoCodecInfo::new(id, &implementations))
-            })
-            .collect()
-    }
-
-    /// Returns encoder implementations available for `id`.
-    pub fn encoder_implementations(id: VideoCodecId) -> Vec<VideoCodec> {
-        RuntimeCodecProbe::probe(VideoCodecType::Encoder(id))
-    }
-
-    /// Returns the first codec with an available encoder, preferring hardware.
-    pub fn default_encoder() -> Option<VideoCodecId> {
-        let codecs = Self::available();
-        codecs
-            .iter()
-            .find(|codec| codec.encoder_available && codec.encoder_hardware)
-            .or_else(|| codecs.iter().find(|codec| codec.encoder_available))
-            .map(|codec| codec.id)
-    }
-
-    /// Returns the first codec with an available Rust decoder.
-    ///
-    /// `nictus-codec` does not expose a decoder backend yet.
-    pub fn default_decoder() -> Option<VideoCodecId> {
-        None
-    }
-}
+impl std::error::Error for ICodecError {}
 
 /// One codec format offered by a factory.
 ///
@@ -146,13 +83,6 @@ impl From<VideoCodecId> for ISdpVideoFormat {
 impl ISdpVideoFormat {
     fn new(codec_id: VideoCodecId) -> Self {
         Self { codec_id }
-    }
-
-    fn name(self) -> &'static str {
-        match self.codec_id {
-            VideoCodecId::AV1 => "AV1",
-            VideoCodecId::H264 => "H264",
-        }
     }
 
     fn from_raw(codec: ICodecVideoCodecId) -> Option<Self> {

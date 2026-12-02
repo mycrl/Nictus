@@ -284,7 +284,10 @@ impl RTCPeerConnection {
     /// # Example
     ///
     /// ```no_run
-    /// use rtc::{RTCError, RTCPeerConnection, channel::DataChannelOptions};
+    /// use nictus_streaming::{
+    ///     channel::DataChannelOptions,
+    ///     connection::{RTCError, RTCPeerConnection},
+    /// };
     ///
     /// async fn open(pc: &RTCPeerConnection) -> Result<(), RTCError> {
     ///     let channel = pc

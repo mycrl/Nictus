@@ -3,6 +3,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Context, Result};
 use futures_util::{StreamExt, stream::BoxStream};
 use nictus::{
+    Nictus,
     gateway::{
         GatewayFault, Session as SessionConfig, SessionFuture, SessionHandler, Signal, SignalInput,
         SignalOutput, VideoCapabilities, VideoCodec, VideoResolution,
@@ -20,9 +21,11 @@ pub struct Node;
 
 impl Node {
     /// Registers and runs a node until the connection exits.
-    pub async fn run(config: Arc<Config>) -> Result<()> {
+    pub async fn run(config: Arc<Config>, nictus: Arc<Nictus>) -> Result<()> {
+        config.streaming.validate(nictus.graphics())?;
+
         loop {
-            if let Err(error) = Self::register(config.clone()).await {
+            if let Err(error) = Self::register(config.clone(), nictus.clone()).await {
                 tracing::warn!(%error, "server connection lost");
             }
 
@@ -30,7 +33,7 @@ impl Node {
         }
     }
 
-    async fn register(config: Arc<Config>) -> Result<()> {
+    async fn register(config: Arc<Config>, nictus: Arc<Nictus>) -> Result<()> {
         let mut resolutions = Vec::with_capacity(config.capture.resolutions.len());
         for resolution in &config.capture.resolutions {
             let resolution = VideoResolution {
@@ -60,6 +63,7 @@ impl Node {
             routes.clone(),
             Arc::new(HostSessions {
                 config: config.clone(),
+                nictus,
             }),
         ));
 
@@ -154,16 +158,18 @@ async fn drive_connection(
 
 struct HostSessions {
     config: Arc<Config>,
+    nictus: Arc<Nictus>,
 }
 
 impl SessionHandler for HostSessions {
     fn on_session(&self, session: SessionConfig, input: SignalInput) -> SessionFuture {
         let config = self.config.clone();
+        let nictus = self.nictus.clone();
 
         Box::pin(async move {
             let (output, receiver) = futures_channel::mpsc::channel(32);
 
-            HostSession::spawn(output, input, session, &config)
+            HostSession::spawn(output, input, session, &config, nictus)
                 .map_err(|error| GatewayFault::new(format!("{error:#}")))?;
 
             Ok(

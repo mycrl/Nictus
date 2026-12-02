@@ -235,7 +235,7 @@ ICodecStatus DeliverEncodedImage(webrtc::EncodedImageCallback *callback,
     return ICodecStatusOk;
 }
 
-bool DeliverDecodedImage(webrtc::DecodedImageCallback *callback, const IVideoFrame &frame, uint32_t rtp_timestamp)
+bool DeliverDecodedImage(webrtc::DecodedImageCallback *callback, IVideoFrame &frame, uint32_t rtp_timestamp)
 {
     if (!callback)
     {
@@ -245,6 +245,11 @@ bool DeliverDecodedImage(webrtc::DecodedImageCallback *callback, const IVideoFra
     IVideoFrame timed = frame;
     timed.rtp_timestamp = rtp_timestamp;
     auto decoded = c_video_frame_into_webrtc_video_frame(&timed);
+    if (decoded && frame.buffer_type == RTCVideoFrameBufferTypeNative)
+    {
+        frame.native_frame.texture_owner = {};
+    }
+
     return decoded && callback->Decoded(*decoded) == WEBRTC_VIDEO_CODEC_OK;
 }
 
@@ -446,7 +451,7 @@ int32_t IVideoEncoder::Encode(const webrtc::VideoFrame &frame, const std::vector
 
     IVideoFrame raw_frame{};
     webrtc::scoped_refptr<webrtc::VideoFrameBuffer> holder;
-    if (!webrtc_video_frame_into_c_video_frame(frame, &raw_frame, &holder, true))
+    if (!webrtc_video_frame_into_c_video_frame(frame, &raw_frame, &holder))
     {
         auto buffer = frame.video_frame_buffer();
         fprintf(stderr,
@@ -470,11 +475,7 @@ int32_t IVideoEncoder::Encode(const webrtc::VideoFrame &frame, const std::vector
 
     const ICodecStatus encode_status =
         _encoder->methods->encode(_encoder, &raw_frame, types.empty() ? nullptr : types.data(), types.size());
-    if (raw_frame.buffer_type == RTCVideoFrameBufferTypeNative && raw_frame.native_frame.texture_lease.release)
-    {
-        raw_frame.native_frame.texture_lease.release(raw_frame.native_frame.texture_lease.context);
-        raw_frame.native_frame.texture_lease = {};
-    }
+    raw_frame.native_frame.texture_owner = {};
     if (encode_status != ICodecStatusOk)
     {
         fprintf(stderr, "[librtc] Encode rejected: rust encode status=%d\n", encode_status);

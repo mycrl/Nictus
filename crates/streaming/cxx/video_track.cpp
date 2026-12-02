@@ -231,10 +231,12 @@ void IVideoTrackSink::OnFrame(const webrtc::VideoFrame &frame)
         if (handler)
         {
             handler(ctx, c_frame);
+            c_frame->native_frame.texture_owner = {};
             c_frame = nullptr;
         }
     }
 
+    release_native_frame_owner(c_frame);
     delete c_frame;
 
     {

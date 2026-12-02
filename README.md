@@ -33,7 +33,7 @@ The project focuses on making the latest frame visible as soon as possible rathe
 - Windows Graphics Capture for desktop frames
 - WASAPI loopback capture for system audio
 - H.264 and AV1 streaming paths
-- GPU-backed frame processing and hardware encoder integration
+- Shared-device GPU frame processing and hardware encoder integration
 - WebRTC media, signaling, retransmission, congestion control, and input transport
 - Adaptive browser jitter-buffer control for changing network conditions
 - Real-time latency, frame, network, and input statistics
@@ -47,8 +47,9 @@ Browser
   <-> Router
         <-> Node
               -> Windows Graphics Capture
-              -> GPU conversion
-              -> low-latency video encoder
+              -> GPU frame copy
+              -> WebRTC video track
+              -> GPU BGRA/RGBA to NV12 + low-latency encoder
               -> WebRTC
 ```
 

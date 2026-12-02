@@ -114,7 +114,8 @@ bool rtc_add_video_track_frame(MediaStreamTrack *track, const IVideoFrame *frame
     }
 
     auto *source = static_cast<IVideoTrackSource *>(track->video_source);
-    auto video_frame = c_video_frame_into_webrtc_video_frame(frame);
+    IVideoFrame converted = *frame;
+    auto video_frame = c_video_frame_into_webrtc_video_frame(&converted);
     if (!video_frame)
     {
         return false;

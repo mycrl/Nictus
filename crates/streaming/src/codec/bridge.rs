@@ -5,10 +5,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow};
-use codec::{
-    RuntimeCodecProbe, VideoCodecType, VideoEncoderError, VideoFrame, VideoFramePayload,
-    VideoFrameType,
-};
+use codec::{VideoFrame, VideoFramePayload, VideoFrameType};
 use parking_lot::Mutex;
 
 use crate::{
@@ -23,14 +20,13 @@ use crate::{
         ICodecVideoEncoderOptions, ICodecVideoFormatList, ICodecVideoFrameType,
         ICodecVideoFrameTypeKey, IVideoFrame, RTCVideoFrameBufferType,
     },
-    media::video_frame_from_raw,
+    media::{video_frame_from_raw, video_frame_to_raw},
 };
 
 use super::{
-    IBridgeError, IEncodedImage, IRateControlParameters, ISdpVideoFormat, IVideoCodecSettings,
-    IVideoDecoder, IVideoDecoderFactory, IVideoDecoderOptions, IVideoDecoderSettings,
-    IVideoEncoder, IVideoEncoderFactory, IVideoEncoderOptions, VideoCodecId,
-    decoder::IUnsupportedVideoDecoderFactory, encoder::INictusVideoEncoderFactory,
+    IBridgeError, ICodecError, IEncodedImage, IRateControlParameters, ISdpVideoFormat,
+    IVideoCodecSettings, IVideoDecoder, IVideoDecoderFactory, IVideoDecoderOptions,
+    IVideoDecoderSettings, IVideoEncoder, IVideoEncoderFactory, IVideoEncoderOptions,
 };
 
 pub(super) struct IBridgeStatus;
@@ -48,38 +44,12 @@ impl IBridgeStatus {
             };
         }
 
-        if let Some(error) = error.downcast_ref::<VideoEncoderError>() {
+        if let Some(error) = error.downcast_ref::<ICodecError>() {
             return match error {
-                VideoEncoderError::CodecNotFound
-                | VideoEncoderError::InvalidCodec
-                | VideoEncoderError::UnsupportedFrame
-                | VideoEncoderError::FrameKindMismatch
-                | VideoEncoderError::UnsupportedTextureFormat
-                | VideoEncoderError::OpenSharedTexture
-                | VideoEncoderError::HardwareUnavailable => ICodecStatusUnsupported as ICodecStatus,
-                VideoEncoderError::InvalidDimensions
-                | VideoEncoderError::InvalidFrameRate
-                | VideoEncoderError::InvalidBitrate
-                | VideoEncoderError::InvalidSoftwareFrame
-                | VideoEncoderError::TextureSizeMismatch
-                | VideoEncoderError::UnexpectedHardwareDevice => {
-                    ICodecStatusInvalidArgument as ICodecStatus
-                }
-                VideoEncoderError::CreateHardwareDevice
-                | VideoEncoderError::InitHardwareDevice
-                | VideoEncoderError::CreateHardwareFrames
-                | VideoEncoderError::InitHardwareFrames
-                | VideoEncoderError::CreateQsvDevice
-                | VideoEncoderError::CreateQsvFrames
-                | VideoEncoderError::CreateContext
-                | VideoEncoderError::CreatePacket
-                | VideoEncoderError::CreateFrame
-                | VideoEncoderError::ReferenceHardwareFrames
-                | VideoEncoderError::CreateFrameBuffer
-                | VideoEncoderError::AcquireSharedTexture => {
-                    ICodecStatusResourceExhausted as ICodecStatus
-                }
-                _ => ICodecStatusInternal as ICodecStatus,
+                ICodecError::InvalidArgument(_) => ICodecStatusInvalidArgument as ICodecStatus,
+                ICodecError::Unsupported(_) => ICodecStatusUnsupported as ICodecStatus,
+                ICodecError::ResourceExhausted(_) => ICodecStatusResourceExhausted as ICodecStatus,
+                ICodecError::Internal(_) => ICodecStatusInternal as ICodecStatus,
             };
         }
 
@@ -92,34 +62,31 @@ impl IVideoFrame {
         let VideoFramePayload::Software {
             data,
             strides: [stride_y, stride_u, stride_v],
-        } = frame.payload
+        } = &frame.payload
         else {
-            return Err(anyhow!(IBridgeError::Unsupported(
-                "decoded native frames are not implemented"
-            )));
+            return video_frame_to_raw(&frame)
+                .map(crate::media::RawVideoFrame::into_raw)
+                .map_err(|error| anyhow!(error));
         };
 
         let data_len = data.len();
         let height = frame.height as usize;
         let chroma_height = height.div_ceil(2);
-
-        let offset_u = (stride_y as usize)
+        let offset_u = (*stride_y as usize)
             .checked_mul(height)
             .filter(|offset| *offset <= data_len)
             .ok_or_else(|| anyhow!(IBridgeError::InvalidArgument("invalid chroma offset")))?;
-
         let offset_v = offset_u
             .checked_add(
-                (stride_u as usize)
+                (*stride_u as usize)
                     .checked_mul(chroma_height)
                     .ok_or_else(|| anyhow!(IBridgeError::InvalidArgument("invalid chroma size")))?,
             )
             .filter(|offset| *offset <= data_len)
             .ok_or_else(|| anyhow!(IBridgeError::InvalidArgument("invalid chroma offset")))?;
-
         let _data_end = offset_v
             .checked_add(
-                (stride_v as usize)
+                (*stride_v as usize)
                     .checked_mul(chroma_height)
                     .ok_or_else(|| anyhow!(IBridgeError::InvalidArgument("invalid chroma size")))?,
             )
@@ -128,9 +95,7 @@ impl IVideoFrame {
 
         let data: Box<[u8]> = data.as_ref().into();
         let data = Box::into_raw(data).cast::<u8>();
-
         let mut output = unsafe { std::mem::zeroed::<Self>() };
-
         output.buffer_type = RTCVideoFrameBufferType::RTCVideoFrameBufferTypeI420;
         output.width = frame.width;
         output.height = frame.height;
@@ -140,10 +105,9 @@ impl IVideoFrame {
         output.planes[0] = data;
         output.planes[1] = unsafe { data.add(offset_u) };
         output.planes[2] = unsafe { data.add(offset_v) };
-        output.strides[0] = stride_y;
-        output.strides[1] = stride_u;
-        output.strides[2] = stride_v;
-
+        output.strides[0] = *stride_y;
+        output.strides[1] = *stride_u;
+        output.strides[2] = *stride_v;
         Ok(output)
     }
 
@@ -151,20 +115,34 @@ impl IVideoFrame {
         let Some(frame) = (unsafe { frame.as_mut() }) else {
             return;
         };
-        if frame.buffer_type == RTCVideoFrameBufferType::RTCVideoFrameBufferTypeI420
-            && !frame.planes[0].is_null()
-        {
-            let height = frame.height as usize;
-            let chroma_height = height.div_ceil(2);
-            let total = (frame.strides[0] as usize)
-                .saturating_mul(height)
-                .saturating_add((frame.strides[1] as usize).saturating_mul(chroma_height))
-                .saturating_add((frame.strides[2] as usize).saturating_mul(chroma_height));
-
-            if total != 0 {
-                let data = ptr::slice_from_raw_parts_mut(frame.planes[0].cast_mut(), total);
-                unsafe {
-                    drop(Box::from_raw(data));
+        match frame.buffer_type {
+            RTCVideoFrameBufferType::RTCVideoFrameBufferTypeI420 => {
+                if !frame.planes[0].is_null() {
+                    let height = frame.height as usize;
+                    let chroma_height = height.div_ceil(2);
+                    let total = (frame.strides[0] as usize)
+                        .saturating_mul(height)
+                        .saturating_add((frame.strides[1] as usize).saturating_mul(chroma_height))
+                        .saturating_add((frame.strides[2] as usize).saturating_mul(chroma_height));
+                    if total != 0 {
+                        let data = ptr::slice_from_raw_parts_mut(frame.planes[0].cast_mut(), total);
+                        unsafe {
+                            drop(Box::from_raw(data));
+                        }
+                    }
+                }
+            }
+            RTCVideoFrameBufferType::RTCVideoFrameBufferTypeNative => {
+                let owner = &mut frame.native_frame.texture_owner;
+                if !owner.context.is_null()
+                    && let Some(release) = owner.release
+                {
+                    unsafe {
+                        release(owner.context);
+                    }
+                    unsafe {
+                        *owner = std::mem::zeroed();
+                    }
                 }
             }
         }
@@ -262,7 +240,7 @@ unsafe extern "C" fn encoder_init(
 
 unsafe extern "C" fn encoder_encode(
     interface: *mut ICodecVideoEncoder,
-    frame: *const IVideoFrame,
+    frame: *mut IVideoFrame,
     frame_types: *const ICodecVideoFrameType,
     frame_type_count: usize,
 ) -> ICodecStatus {
@@ -300,21 +278,7 @@ unsafe extern "C" fn encoder_destroy(interface: *mut ICodecVideoEncoder) {
 }
 
 impl IEncoderFactoryHandle {
-    pub(crate) fn create(
-        codec_id: VideoCodecId,
-        implementation: Option<codec::VideoCodec>,
-    ) -> Option<*mut ICodecVideoEncoderFactory> {
-        let codec = match implementation {
-            Some(codec) if codec.ty() == VideoCodecType::Encoder(codec_id) => {
-                let available = RuntimeCodecProbe::probe(VideoCodecType::Encoder(codec_id));
-                available.contains(&codec).then_some(codec)?
-            }
-            Some(_) => return None,
-            None => RuntimeCodecProbe::probe(VideoCodecType::Encoder(codec_id))
-                .into_iter()
-                .next()?,
-        };
-
+    pub(crate) fn create(factory: Box<dyn IVideoEncoderFactory>) -> *mut ICodecVideoEncoderFactory {
         let mut handle = Box::new(Self {
             interface: ICodecVideoEncoderFactory {
                 abi_version: crate::ABI_VERSION,
@@ -322,13 +286,13 @@ impl IEncoderFactoryHandle {
                 methods: &ENCODER_FACTORY_METHODS,
                 context: ptr::null_mut(),
             },
-            factory: Box::new(INictusVideoEncoderFactory::new(codec, codec_id)),
+            factory,
         });
 
         let interface = ptr::from_mut(&mut handle.interface).cast();
         handle.interface.context = interface;
 
-        Some(Box::into_raw(handle).cast())
+        Box::into_raw(handle).cast()
     }
 
     unsafe fn from_interface<'a>(interface: *mut ICodecVideoEncoderFactory) -> Option<&'a Self> {
@@ -532,7 +496,7 @@ impl IEncoderHandle {
 
     unsafe fn encode(
         interface: *mut ICodecVideoEncoder,
-        frame: *const IVideoFrame,
+        frame: *mut IVideoFrame,
         frame_types: *const ICodecVideoFrameType,
         frame_type_count: usize,
     ) -> ICodecStatus {
@@ -541,7 +505,7 @@ impl IEncoderHandle {
                 return ICodecStatusInvalidArgument as ICodecStatus;
             };
 
-            let Some(frame) = (unsafe { frame.as_ref() }) else {
+            let Some(frame) = (unsafe { frame.as_mut() }) else {
                 return ICodecStatusInvalidArgument as ICodecStatus;
             };
 
@@ -577,7 +541,10 @@ impl IEncoderHandle {
             let requested_types = [frame.ty];
             match handle.encoder.lock().encode(frame, &requested_types) {
                 Ok(()) => ICodecStatusOk as ICodecStatus,
-                Err(error) => IBridgeStatus::from_error(&error),
+                Err(error) => {
+                    tracing::error!(target: "codec", %error, "failed to encode WebRTC frame");
+                    IBridgeStatus::from_error(&error)
+                }
             }
         })
     }
@@ -602,7 +569,10 @@ impl IEncoderHandle {
             let image = match handle.encoder.lock().next_encoded_image() {
                 Ok(Some(image)) => image,
                 Ok(None) => return ICodecStatusPending as ICodecStatus,
-                Err(error) => return IBridgeStatus::from_error(&error),
+                Err(error) => {
+                    tracing::error!(target: "codec", %error, "failed to read encoded WebRTC frame");
+                    return IBridgeStatus::from_error(&error);
+                }
             };
 
             *output = image.into_raw();
@@ -680,7 +650,7 @@ struct IDecoderHandle {
 }
 
 impl IDecoderFactoryHandle {
-    pub(crate) fn create(codec_id: VideoCodecId) -> *mut ICodecVideoDecoderFactory {
+    pub(crate) fn create(factory: Box<dyn IVideoDecoderFactory>) -> *mut ICodecVideoDecoderFactory {
         let mut handle = Box::new(Self {
             interface: ICodecVideoDecoderFactory {
                 abi_version: crate::ABI_VERSION,
@@ -688,7 +658,7 @@ impl IDecoderFactoryHandle {
                 methods: &DECODER_FACTORY_METHODS,
                 context: ptr::null_mut(),
             },
-            factory: Box::new(IUnsupportedVideoDecoderFactory::new(codec_id)),
+            factory,
         });
 
         let interface = ptr::from_mut(&mut handle.interface).cast();

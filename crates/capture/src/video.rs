@@ -1,43 +1,46 @@
 use std::{
     any::Any,
+    mem,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
 
-use convert::Converter;
+use hal::{Graphics, Texture};
+use parking_lot::Mutex;
 use windows::{
-    Win32::Graphics::{
-        Direct3D11::{
-            D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-            D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
-            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext,
-            ID3D11Texture2D,
-        },
-        Dxgi::{
-            Common::{
-                DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
-                DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    Graphics::Capture::GraphicsCaptureItem,
+    Win32::{
+        Graphics::Gdi::HMONITOR,
+        System::{
+            Threading::GetCurrentThreadId,
+            WinRT::{
+                CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
+                DispatcherQueueOptions, Graphics::Capture::IGraphicsCaptureItemInterop,
+                RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
             },
-            IDXGIKeyedMutex,
+        },
+        UI::WindowsAndMessaging::{
+            DispatchMessageW, GetMessageW, MSG, PostQuitMessage, TranslateMessage,
         },
     },
-    core::Interface,
+    core::Result as WindowsResult,
 };
-
 use windows_capture::{
-    capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
+    capture::{CaptureControl, Context, GraphicsCaptureApiError, GraphicsCaptureApiHandler},
     frame::Frame,
-    graphics_capture_api::InternalCaptureControl,
+    graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl},
     monitor::Monitor,
     settings::{
         ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-        MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+        GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings,
     },
 };
+use windows_future::AsyncActionCompletedHandler;
 
 use crate::{CaptureError, Result};
 
@@ -111,204 +114,41 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
         .collect()
 }
 
-/// Pixel format delivered by the capture worker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CapturedPixelFormat {
-    /// 8-bit BGRA.
-    Bgra8,
-    /// 8-bit RGBA.
-    Rgba8,
-    /// 8-bit semi-planar NV12.
-    Nv12,
-}
-
-impl CapturedPixelFormat {
-    fn dxgi_format(self) -> DXGI_FORMAT {
-        match self {
-            Self::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
-            Self::Rgba8 => DXGI_FORMAT_R8G8B8A8_UNORM,
-            Self::Nv12 => DXGI_FORMAT_NV12,
-        }
-    }
-}
-
-/// Scaling behavior used when converted output size differs from the source.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ScalingMode {
-    /// Scale the complete source into the complete target frame.
-    #[default]
-    Stretch,
-}
-
-/// Converted video output requested by a capture consumer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VideoOutput {
-    /// Target width in pixels.
-    pub width: u32,
-    /// Target height in pixels.
-    pub height: u32,
-    /// Target pixel format.
-    pub format: CapturedPixelFormat,
-    /// Scaling behavior.
-    pub scaling: ScalingMode,
-    /// Create an NT-handle keyed-mutex texture for cross-device GPU sharing.
-    pub shared: bool,
-}
-
-impl VideoOutput {
-    /// Validates dimensions and format-specific constraints.
-    pub fn validate(&self) -> Result<()> {
-        if self.width == 0 || self.height == 0 {
-            return Err(CaptureError::Conversion(
-                "output dimensions must be positive".to_owned(),
-            ));
-        }
-
-        if self.format == CapturedPixelFormat::Nv12
-            && (!self.width.is_multiple_of(2) || !self.height.is_multiple_of(2))
-        {
-            return Err(CaptureError::Conversion(
-                "NV12 output dimensions must be even".to_owned(),
-            ));
-        }
-
-        match self.scaling {
-            ScalingMode::Stretch => {}
-        }
-
-        Ok(())
-    }
-}
-
-/// Video output mode for a capture session.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CaptureOutput {
-    /// Deliver the original Windows Graphics Capture texture.
-    #[default]
-    Native,
-    /// GPU-convert and scale each frame before invoking the sink.
-    Converted(VideoOutput),
-}
-
-/// One captured display texture.
-///
-/// Native frames are valid only for the duration of [`FrameSink::on_frame`].
-/// Converted frames expose an `Arc` texture that can be retained safely.
+/// One independently owned captured texture.
 pub struct CapturedFrame {
-    texture: CapturedTexture,
-    device: ID3D11Device,
-    device_context: ID3D11DeviceContext,
-    keyed_mutex: Option<IDXGIKeyedMutex>,
-    width: u32,
-    height: u32,
-    dxgi_format: u32,
-    pixel_format: CapturedPixelFormat,
+    texture: Arc<Texture>,
     timestamp: Duration,
 }
 
-enum CapturedTexture {
-    Borrowed(ID3D11Texture2D),
-    Shared(Arc<ID3D11Texture2D>),
-}
-
 impl CapturedFrame {
-    /// Width in pixels.
+    /// Returns the retained BGRA texture.
+    pub fn texture(&self) -> &Arc<Texture> {
+        &self.texture
+    }
+
+    /// Returns the captured width in pixels.
     pub fn width(&self) -> u32 {
-        self.width
+        self.texture.width()
     }
 
-    /// Height in pixels.
+    /// Returns the captured height in pixels.
     pub fn height(&self) -> u32 {
-        self.height
+        self.texture.height()
     }
 
-    /// Capture timestamp relative to the Windows Graphics Capture clock.
+    /// Returns the capture timestamp relative to the Windows Graphics Capture
+    /// clock.
     pub fn timestamp(&self) -> Duration {
         self.timestamp
-    }
-
-    /// Pixel format selected by this crate.
-    pub fn pixel_format(&self) -> CapturedPixelFormat {
-        self.pixel_format
-    }
-
-    /// Raw DXGI format value.
-    pub fn dxgi_format(&self) -> u32 {
-        self.dxgi_format
-    }
-
-    /// Captured D3D11 texture, without a CPU copy.
-    pub fn texture(&self) -> &ID3D11Texture2D {
-        match &self.texture {
-            CapturedTexture::Borrowed(texture) => texture,
-            CapturedTexture::Shared(texture) => texture,
-        }
-    }
-
-    /// Returns the pooled texture for converted frames.
-    ///
-    /// Native Windows Graphics Capture frames return `None` because they
-    /// cannot be retained past the capture callback.
-    pub fn texture_arc(&self) -> Option<Arc<ID3D11Texture2D>> {
-        match &self.texture {
-            CapturedTexture::Borrowed(_) => None,
-            CapturedTexture::Shared(texture) => Some(texture.clone()),
-        }
-    }
-
-    /// D3D11 device that owns the texture.
-    pub fn device(&self) -> &ID3D11Device {
-        &self.device
-    }
-
-    /// D3D11 immediate context used by the capture worker.
-    pub fn device_context(&self) -> &ID3D11DeviceContext {
-        &self.device_context
-    }
-}
-
-impl Drop for CapturedFrame {
-    fn drop(&mut self) {
-        let CapturedTexture::Shared(texture) = &self.texture else {
-            return;
-        };
-
-        if Arc::strong_count(texture) != 2 {
-            return;
-        }
-
-        if let Some(mutex) = &self.keyed_mutex {
-            unsafe {
-                let _ = mutex.AcquireSync(1, 0);
-                let _ = mutex.ReleaseSync(0);
-            }
-        }
-    }
-}
-
-impl CapturedFrame {
-    fn from_native(frame: &mut Frame<'_>, timestamp: Duration) -> Self {
-        Self {
-            texture: CapturedTexture::Borrowed(frame.as_raw_texture().clone()),
-            device: frame.device().clone(),
-            device_context: frame.device_context().clone(),
-            keyed_mutex: None,
-            width: frame.width(),
-            height: frame.height(),
-            dxgi_format: frame.desc().Format.0 as u32,
-            pixel_format: CapturedPixelFormat::Bgra8,
-            timestamp,
-        }
     }
 }
 
 /// Receives captured frames directly from the Windows capture thread.
 ///
-/// `on_frame` must return quickly and must not block. It is called without an
-/// intermediate frame queue to keep latency bounded. Converted frames can be
-/// retained by cloning [`CapturedFrame::texture_arc`].
+/// `on_frame` is called after rate limiting and the GPU copy. It must return
+/// quickly and must not block.
 pub trait FrameSink: Send + Sync + 'static {
-    /// Handles one captured frame.
+    /// Handles one independently owned captured frame.
     fn on_frame(&self, frame: &CapturedFrame);
 }
 
@@ -321,12 +161,34 @@ where
     }
 }
 
-/// A display capture session.
+/// Options for a display capture session.
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureOptions {
+    /// Maximum callback rate.
+    pub output_fps: f64,
+    /// Include the Windows cursor in captured frames.
+    pub cursor: bool,
+    /// Draw the Windows Graphics Capture border when the OS allows it.
+    pub draw_border: bool,
+}
+
+impl Default for CaptureOptions {
+    fn default() -> Self {
+        Self {
+            output_fps: 60.0,
+            cursor: true,
+            draw_border: false,
+        }
+    }
+}
+
+/// A display capture session sharing one Nictus graphics device.
 ///
 /// ```no_run
 /// use std::sync::Arc;
 ///
-/// use capture::{Capture, CapturedFrame, FrameSink, list_monitors};
+/// use nictus_capture::{Capture, CapturedFrame, FrameSink, list_monitors};
+/// use hal::Graphics;
 ///
 /// struct Sink;
 ///
@@ -337,8 +199,9 @@ where
 /// }
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let graphics = Arc::new(Graphics::new()?);
 /// let monitor = list_monitors()?.into_iter().next().ok_or("no monitor")?;
-/// let mut capture = Capture::new(monitor.id, Arc::new(Sink), 60.0)?;
+/// let mut capture = Capture::new(monitor.id, graphics, Arc::new(Sink), 60.0)?;
 /// capture.start()?;
 /// capture.set_output_fps(30.0)?;
 /// capture.stop()?;
@@ -347,50 +210,28 @@ where
 /// ```
 pub struct Capture {
     monitor: MonitorId,
+    graphics: Arc<Graphics>,
     sink: Arc<dyn FrameSink>,
     rate: Arc<RateControl>,
     cursor: bool,
     draw_border: bool,
-    output: CaptureOutput,
     control: Option<CaptureControl<CaptureHandler, CaptureHandlerError>>,
-}
-
-/// Options for a display capture session.
-#[derive(Clone, Copy, Debug)]
-pub struct CaptureOptions {
-    /// Maximum output callback rate.
-    pub output_fps: f64,
-    /// Include the Windows cursor in captured frames.
-    pub cursor: bool,
-    /// Draw the Windows Graphics Capture border when the OS allows it.
-    pub draw_border: bool,
-    /// Native or converted video output.
-    pub output: CaptureOutput,
-}
-
-impl Default for CaptureOptions {
-    fn default() -> Self {
-        Self {
-            output_fps: 60.0,
-            cursor: true,
-            draw_border: false,
-            output: CaptureOutput::Native,
-        }
-    }
 }
 
 impl Capture {
     /// Creates a paused capture session for one monitor.
-    ///
-    /// `output_fps` is a maximum callback rate. Windows Graphics Capture
-    /// remains change-driven, so the actual rate can be lower when the display
-    /// does not update.
-    pub fn new<S>(monitor: MonitorId, sink: S, output_fps: f64) -> Result<Self>
+    pub fn new<S>(
+        monitor: MonitorId,
+        graphics: Arc<Graphics>,
+        sink: S,
+        output_fps: f64,
+    ) -> Result<Self>
     where
         S: FrameSink,
     {
         Self::new_with_options(
             monitor,
+            graphics,
             sink,
             CaptureOptions {
                 output_fps,
@@ -400,17 +241,22 @@ impl Capture {
     }
 
     /// Creates a paused capture session with explicit capture options.
-    pub fn new_with_options<S>(monitor: MonitorId, sink: S, options: CaptureOptions) -> Result<Self>
+    pub fn new_with_options<S>(
+        monitor: MonitorId,
+        graphics: Arc<Graphics>,
+        sink: S,
+        options: CaptureOptions,
+    ) -> Result<Self>
     where
         S: FrameSink,
     {
         Ok(Self {
             monitor,
+            graphics,
             sink: Arc::new(sink),
             rate: Arc::new(RateControl::new(options.output_fps)?),
             cursor: options.cursor,
             draw_border: options.draw_border,
-            output: options.output,
             control: None,
         })
     }
@@ -421,39 +267,22 @@ impl Capture {
             return Err(CaptureError::AlreadyRunning);
         }
 
-        // Join a worker that ended because the monitor was disconnected or a
-        // sink failed before starting a new session.
         self.stop()?;
 
         let flags = HandlerFlags {
             sink: self.sink.clone(),
             rate: self.rate.clone(),
-            output: self.output,
+            graphics: self.graphics.clone(),
+        };
+        let worker = CaptureWorker {
+            monitor: self.monitor,
+            graphics: self.graphics.clone(),
+            flags,
+            cursor: self.cursor,
+            draw_border: self.draw_border,
         };
 
-        let settings = Settings::new(
-            self.monitor.monitor,
-            if self.cursor {
-                CursorCaptureSettings::WithCursor
-            } else {
-                CursorCaptureSettings::WithoutCursor
-            },
-            if self.draw_border {
-                DrawBorderSettings::WithBorder
-            } else {
-                DrawBorderSettings::WithoutBorder
-            },
-            SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Default,
-            DirtyRegionSettings::Default,
-            ColorFormat::Bgra8,
-            flags,
-        );
-
-        let control = CaptureHandler::start_free_threaded(settings)
-            .map_err(|error| CaptureError::Start(error.to_string()))?;
-
-        self.control = Some(control);
+        self.control = Some(worker.start()?);
         Ok(())
     }
 
@@ -476,7 +305,7 @@ impl Capture {
     /// Changes the maximum output FPS for the running session.
     ///
     /// The next captured frame can be delivered immediately. Excess frames are
-    /// dropped before the sink and are never queued.
+    /// dropped before the texture copy and sink.
     pub fn set_output_fps(&self, output_fps: f64) -> Result<()> {
         self.rate.set_fps(output_fps)
     }
@@ -503,15 +332,14 @@ impl Drop for Capture {
 struct HandlerFlags {
     sink: Arc<dyn FrameSink>,
     rate: Arc<RateControl>,
-    output: CaptureOutput,
+    graphics: Arc<Graphics>,
 }
 
 struct CaptureHandler {
     sink: Arc<dyn FrameSink>,
     rate: Arc<RateControl>,
+    graphics: Arc<Graphics>,
     limiter: FrameLimiter,
-    output: CaptureOutput,
-    conversion: Option<ConversionState>,
 }
 
 impl GraphicsCaptureApiHandler for CaptureHandler {
@@ -519,13 +347,7 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
     type Error = CaptureHandlerError;
 
     fn new(context: Context<Self::Flags>) -> std::result::Result<Self, Self::Error> {
-        Ok(Self {
-            sink: context.flags.sink,
-            rate: context.flags.rate,
-            limiter: FrameLimiter::default(),
-            output: context.flags.output,
-            conversion: None,
-        })
+        Ok(Self::from_flags(context.flags))
     }
 
     fn on_frame_arrived(
@@ -538,36 +360,29 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
         }
 
         let timestamp = duration_from_ticks(frame.timestamp()?.Duration);
+        let texture = Arc::new(Texture::copy_from_raw(
+            self.graphics.clone(),
+            frame.as_raw_texture(),
+        )?);
+        let captured = CapturedFrame { texture, timestamp };
         let sink = self.sink.clone();
-        let captured = match self.output {
-            CaptureOutput::Native => CapturedFrame::from_native(frame, timestamp),
-            CaptureOutput::Converted(output) => {
-                if self.conversion.is_none() {
-                    self.conversion = Some(
-                        ConversionState::new(frame.device(), output)
-                            .map_err(|error| CaptureHandlerError::Conversion(error.to_string()))?,
-                    );
-                }
-
-                let Some(captured) = self
-                    .conversion
-                    .as_mut()
-                    .expect("conversion state was initialized")
-                    .convert(frame, timestamp)
-                    .map_err(|error| CaptureHandlerError::Conversion(error.to_string()))?
-                else {
-                    return Ok(());
-                };
-
-                captured
-            }
-        };
 
         match catch_unwind(AssertUnwindSafe(|| sink.on_frame(&captured))) {
             Ok(()) => Ok(()),
             Err(payload) => Err(CaptureHandlerError::SinkPanicked(panic_message(
                 payload.as_ref(),
             ))),
+        }
+    }
+}
+
+impl CaptureHandler {
+    fn from_flags(flags: HandlerFlags) -> Self {
+        Self {
+            sink: flags.sink,
+            rate: flags.rate,
+            graphics: flags.graphics,
+            limiter: FrameLimiter::default(),
         }
     }
 }
@@ -580,196 +395,190 @@ enum CaptureHandlerError {
     #[error("failed to read capture timestamp: {0}")]
     Timestamp(#[from] windows::core::Error),
 
-    #[error("video conversion failed: {0}")]
-    Conversion(String),
+    #[error("failed to copy captured texture: {0}")]
+    Texture(#[from] hal::GraphicsError),
 }
 
-const TEXTURE_POOL_SIZE: usize = 8;
-
-struct ConversionState {
-    converter: Converter,
-    slots: Vec<OutputSlot>,
-    output: VideoOutput,
-    exhausted: bool,
+struct CaptureWorker {
+    monitor: MonitorId,
+    graphics: Arc<Graphics>,
+    flags: HandlerFlags,
+    cursor: bool,
+    draw_border: bool,
 }
 
-struct OutputSlot {
-    texture: Arc<ID3D11Texture2D>,
-    keyed_mutex: Option<IDXGIKeyedMutex>,
-}
-
-impl ConversionState {
-    fn new(device: &ID3D11Device, output: VideoOutput) -> Result<Self> {
-        output.validate()?;
-
-        let converter =
-            Converter::new(device).map_err(|error| CaptureError::Conversion(error.to_string()))?;
-
-        let slots = (0..TEXTURE_POOL_SIZE)
-            .map(|_| OutputSlot::new(device, output))
-            .collect::<Result<Vec<_>>>()?;
-
-        Ok(Self {
-            converter,
-            slots,
-            output,
-            exhausted: false,
-        })
-    }
-
-    fn convert(
-        &mut self,
-        frame: &mut Frame<'_>,
-        timestamp: Duration,
-    ) -> Result<Option<CapturedFrame>> {
-        let Some(slot) = self.slots.iter().find(|slot| {
-            is_uniquely_owned(&slot.texture) && acquire_writable(&slot.keyed_mutex).unwrap_or(false)
-        }) else {
-            if !self.exhausted {
-                tracing::warn!("video conversion texture pool exhausted; dropping frames");
-
-                self.exhausted = true;
-            }
-
-            return Ok(None);
-        };
-
-        self.exhausted = false;
-
-        if let Err(error) = self
-            .converter
-            .convert(frame.as_raw_texture(), &slot.texture)
-        {
-            if let Some(mutex) = &slot.keyed_mutex {
-                unsafe {
-                    let _ = mutex.ReleaseSync(0);
+impl CaptureWorker {
+    fn start(self) -> Result<CaptureControl<CaptureHandler, CaptureHandlerError>> {
+        let (startup_tx, startup_rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("nictus-wgc".to_owned())
+            .spawn(move || {
+                let result = self.run(startup_tx);
+                if let Err(error) = &result {
+                    tracing::error!(target: "capture", %error, "Windows Graphics Capture worker stopped");
                 }
+
+                result
+            })
+            .map_err(|error| CaptureError::Start(error.to_string()))?;
+
+        let startup = match startup_rx.recv() {
+            Ok(startup) => startup,
+            Err(_) => {
+                return match thread.join() {
+                    Ok(Ok(())) => Err(CaptureError::Start(
+                        "capture thread exited before publishing its control handles".to_owned(),
+                    )),
+                    Ok(Err(error)) => Err(CaptureError::Start(error.to_string())),
+                    Err(_) => Err(CaptureError::Start("capture thread panicked".to_owned())),
+                };
             }
-
-            return Err(CaptureError::Conversion(error.to_string()));
-        }
-
-        unsafe {
-            frame.device_context().Flush();
-
-            if let Some(mutex) = &slot.keyed_mutex
-                && let Err(error) = mutex.ReleaseSync(1)
-            {
-                return Err(CaptureError::Conversion(error.to_string()));
-            }
-        }
-
-        Ok(Some(CapturedFrame {
-            texture: CapturedTexture::Shared(slot.texture.clone()),
-            device: frame.device().clone(),
-            device_context: frame.device_context().clone(),
-            keyed_mutex: slot.keyed_mutex.clone(),
-            width: self.output.width,
-            height: self.output.height,
-            dxgi_format: self.output.format.dxgi_format().0 as u32,
-            pixel_format: self.output.format,
-            timestamp,
-        }))
-    }
-}
-
-fn is_uniquely_owned<T>(value: &Arc<T>) -> bool {
-    Arc::strong_count(value) == 1
-}
-
-fn acquire_writable(mutex: &Option<IDXGIKeyedMutex>) -> Result<bool> {
-    let Some(mutex) = mutex else {
-        return Ok(true);
-    };
-
-    unsafe {
-        if mutex.AcquireSync(0, 0).is_ok() {
-            return Ok(true);
-        }
-
-        // No external Arc owns this slot, so a key left at the consumer value
-        // is stale. Return it to the producer before reusing the texture.
-        if mutex.AcquireSync(1, 0).is_ok() {
-            let _ = mutex.ReleaseSync(0);
-
-            tracing::debug!("recovered shared texture slot with a stale consumer key");
-
-            return mutex
-                .AcquireSync(0, 0)
-                .map(|_| true)
-                .map_err(|error| CaptureError::Conversion(error.to_string()));
-        }
-    }
-
-    Ok(false)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_uniquely_owned;
-    use std::sync::Arc;
-
-    #[test]
-    fn texture_slot_is_reused_only_after_every_clone_is_dropped() {
-        let texture = Arc::new(1_u8);
-        assert!(is_uniquely_owned(&texture));
-
-        let retained = texture.clone();
-        assert!(!is_uniquely_owned(&texture));
-
-        drop(retained);
-        assert!(is_uniquely_owned(&texture));
-    }
-}
-
-impl OutputSlot {
-    fn new(device: &ID3D11Device, output: VideoOutput) -> Result<Self> {
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: output.width,
-            Height: output.height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: output.format.dxgi_format(),
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: if output.shared {
-                (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0)
-                    as u32
-            } else {
-                0
-            },
         };
 
-        let mut texture = None;
-        unsafe {
-            device
-                .CreateTexture2D(&desc, None, Some(&mut texture))
-                .map_err(|error| CaptureError::Conversion(error.to_string()))?;
-        }
+        Ok(CaptureControl::new(thread, startup.halt, startup.callback))
+    }
 
-        let texture = texture.ok_or_else(|| {
-            CaptureError::Conversion("CreateTexture2D returned no texture".to_owned())
+    fn run(
+        self,
+        startup_tx: mpsc::Sender<CaptureStartup>,
+    ) -> std::result::Result<(), GraphicsCaptureApiError<CaptureHandlerError>> {
+        let _apartment =
+            Apartment::initialize().map_err(|_| GraphicsCaptureApiError::FailedToInitWinRT)?;
+        let controller = unsafe { CreateDispatcherQueueController(dispatcher_queue_options()) }
+            .map_err(|_| GraphicsCaptureApiError::FailedToCreateDispatcherQueueController)?;
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let result = Arc::new(Mutex::new(None));
+        let callback = Arc::new(Mutex::new(CaptureHandler::from_flags(self.flags)));
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|error| {
+                tracing::error!(
+                    target: "capture",
+                    %error,
+                    "failed to activate GraphicsCaptureItem factory"
+                );
+
+                GraphicsCaptureApiError::ItemConvertFailed
+            })?;
+        let monitor = HMONITOR(self.monitor.raw_hmonitor());
+        let item = unsafe { interop.CreateForMonitor(monitor) }.map_err(|error| {
+            tracing::error!(
+                target: "capture",
+                %error,
+                hmonitor = ?self.monitor.raw_hmonitor(),
+                "failed to create GraphicsCaptureItem for monitor"
+            );
+
+            GraphicsCaptureApiError::ItemConvertFailed
         })?;
+        let item = GraphicsCaptureItemType::Monitor((item, self.monitor.monitor));
+        let mut capture = GraphicsCaptureApi::new(
+            self.graphics.device().clone(),
+            self.graphics.context().clone(),
+            item,
+            callback.clone(),
+            if self.cursor {
+                CursorCaptureSettings::WithCursor
+            } else {
+                CursorCaptureSettings::WithoutCursor
+            },
+            if self.draw_border {
+                DrawBorderSettings::WithBorder
+            } else {
+                DrawBorderSettings::WithoutBorder
+            },
+            SecondaryWindowSettings::Default,
+            MinimumUpdateIntervalSettings::Default,
+            DirtyRegionSettings::Default,
+            ColorFormat::Bgra8,
+            thread_id,
+            result.clone(),
+        )
+        .map_err(GraphicsCaptureApiError::GraphicsCaptureApiError)?;
 
-        let keyed_mutex = if output.shared {
-            Some(
-                texture
-                    .cast::<IDXGIKeyedMutex>()
-                    .map_err(|error| CaptureError::Conversion(error.to_string()))?,
-            )
-        } else {
-            None
-        };
+        capture
+            .start_capture()
+            .map_err(GraphicsCaptureApiError::GraphicsCaptureApiError)?;
 
-        Ok(Self {
-            texture: Arc::new(texture),
-            keyed_mutex,
-        })
+        startup_tx
+            .send(CaptureStartup {
+                halt: capture.halt_handle(),
+                callback,
+            })
+            .map_err(|_| GraphicsCaptureApiError::FailedToStartCaptureThread)?;
+
+        capture_message_loop()?;
+
+        let async_action = controller
+            .ShutdownQueueAsync()
+            .map_err(|_| GraphicsCaptureApiError::FailedToShutdownDispatcherQueue)?;
+        async_action
+            .SetCompleted(&AsyncActionCompletedHandler::new(
+                move |_, _| -> WindowsResult<()> {
+                    unsafe {
+                        PostQuitMessage(0);
+                    }
+
+                    Ok(())
+                },
+            ))
+            .map_err(|_| GraphicsCaptureApiError::FailedToSetDispatcherQueueCompletedHandler)?;
+
+        capture_message_loop()?;
+        capture.stop_capture();
+
+        if let Some(error) = result.lock().take() {
+            return Err(GraphicsCaptureApiError::FrameHandlerError(error));
+        }
+
+        Ok(())
+    }
+}
+
+struct CaptureStartup {
+    halt: Arc<AtomicBool>,
+    callback: Arc<Mutex<CaptureHandler>>,
+}
+
+struct Apartment;
+
+impl Apartment {
+    fn initialize() -> WindowsResult<Self> {
+        unsafe {
+            RoInitialize(RO_INIT_MULTITHREADED)?;
+        }
+
+        Ok(Self)
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe {
+            RoUninitialize();
+        }
+    }
+}
+
+const fn dispatcher_queue_options() -> DispatcherQueueOptions {
+    DispatcherQueueOptions {
+        dwSize: mem::size_of::<DispatcherQueueOptions>() as u32,
+        threadType: DQTYPE_THREAD_CURRENT,
+        apartmentType: DQTAT_COM_NONE,
+    }
+}
+
+fn capture_message_loop<E>() -> std::result::Result<(), GraphicsCaptureApiError<E>> {
+    let mut message = MSG::default();
+
+    loop {
+        match unsafe { GetMessageW(&mut message, None, 0, 0).0 } {
+            -1 => return Err(GraphicsCaptureApiError::FailedToRunMessageLoop),
+            0 => return Ok(()),
+            _ => unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            },
+        }
     }
 }
 

@@ -472,19 +472,24 @@ impl MediaStreamTrack<VideoTrack> {
 
     /// Sends one video frame on a locally created track.
     ///
-    /// D3D11 frames retain the pooled texture Arc until WebRTC and the encoder
-    /// release it. Returns `false` for invalid frame data.
+    /// D3D11 texture ownership moves through WebRTC and returns to the Rust
+    /// encoder via `Arc::from_raw`. Returns `false` for invalid frame data.
     pub fn add_frame(&self, frame: &VideoFrame) -> bool {
-        let Ok(raw) = video_frame_to_raw(frame) else {
+        let Ok(mut raw) = video_frame_to_raw(frame) else {
             return false;
         };
 
-        unsafe {
+        let accepted = unsafe {
             crate::cxx::rtc_add_video_track_frame(
                 self.0.raw.cast_mut(),
                 std::ptr::from_ref(&raw.raw),
             )
+        };
+        if accepted {
+            raw.disarm();
         }
+
+        accepted
     }
 
     /// Registers an additional video sink with the native WebRTC track.
@@ -591,7 +596,7 @@ unsafe extern "C" fn add_sink_callback(error: crate::cxx::RTCTrackSinkError, ctx
 unsafe extern "C" fn frame_callback<F: MediaFrame>(ctx: *mut c_void, raw: *mut F::Raw) {
     if !ctx.is_null() && !raw.is_null() {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            if let Some(frame) = unsafe { F::from_raw(&*raw) } {
+            if let Some(frame) = unsafe { F::from_raw(raw) } {
                 unsafe { &*ctx.cast::<Box<FrameSink<F>>>() }.sink(frame);
             }
         }));

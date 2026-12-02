@@ -27,12 +27,9 @@
 //! # Example
 //!
 //! ```no_run
-//! use std::sync::Arc;
-//!
-//! use rtc::{
-//!     RTCConfiguration,
-//!     RTCPeerConnection,
-//!     codec::{VideoCodecConfig, VideoCodecId},
+//! use nictus_streaming::{
+//!     codec::RTCVideoCodecFactories,
+//!     connection::{RTCConfiguration, RTCPeerConnection},
 //!     observer::RTCPeerConnectionObserver,
 //!     track::{MediaStreamTrack, VideoTrack},
 //! };
@@ -42,7 +39,7 @@
 //! impl RTCPeerConnectionObserver for App {}
 //!
 //! async fn offer(pc: &RTCPeerConnection) -> Result<(), Box<dyn std::error::Error>> {
-//!     let track = Arc::new(MediaStreamTrack::<VideoTrack>::new("camera")?);
+//!     let track = MediaStreamTrack::<VideoTrack>::new("camera")?;
 //!     pc.add_track(track, "local").await?;
 //!
 //!     let offer = pc.create_offer().await?;
@@ -55,7 +52,7 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let pc = RTCPeerConnection::new(
 //!     &RTCConfiguration::default(),
-//!     VideoCodecConfig::symmetric(VideoCodecId::AV1),
+//!     RTCVideoCodecFactories::default(),
 //!     App,
 //! )?;
 //! let _pending = offer(&pc);
@@ -101,7 +98,7 @@ use crate::codec::VideoCodecId;
 ///
 /// [`initialize`] compares it with `rtc_get_abi_version`. A mismatch means the
 /// loaded `rtc` library cannot be used with this crate.
-pub const ABI_VERSION: u32 = 17;
+pub const ABI_VERSION: u32 = 19;
 
 /// One supported output resolution.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,8 +171,8 @@ pub enum InitializeError {
 /// # Example
 ///
 /// ```no_run
-/// fn main() -> Result<(), rtc::InitializeError> {
-///     rtc::initialize()?;
+/// fn main() -> Result<(), nictus_streaming::InitializeError> {
+///     nictus_streaming::initialize()?;
 ///     Ok(())
 /// }
 /// ```
@@ -208,11 +205,9 @@ pub fn initialize() -> Result<(), InitializeError> {
 /// # Example
 ///
 /// ```no_run
-/// use rtc::{
-///     RTCConfiguration,
-///     RTCError,
-///     RTCPeerConnection,
-///     codec::{VideoCodecConfig, VideoCodecId},
+/// use nictus_streaming::{
+///     codec::RTCVideoCodecFactories,
+///     connection::{RTCConfiguration, RTCError, RTCPeerConnection},
 ///     observer::RTCPeerConnectionObserver,
 /// };
 ///
@@ -223,11 +218,11 @@ pub fn initialize() -> Result<(), InitializeError> {
 /// fn main() -> Result<(), RTCError> {
 ///     let pc = RTCPeerConnection::new(
 ///         &RTCConfiguration::default(),
-///         VideoCodecConfig::symmetric(VideoCodecId::AV1),
+///         RTCVideoCodecFactories::default(),
 ///         App,
 ///     )?;
 ///     drop(pc);
-///     rtc::shutdown();
+///     nictus_streaming::shutdown();
 ///     Ok(())
 /// }
 /// ```

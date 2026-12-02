@@ -27,7 +27,7 @@
 #endif
 
 // ABI version reported by rtc_get_abi_version.
-#define LIBRTC_ABI_VERSION 17
+#define LIBRTC_ABI_VERSION 19
 
 #ifdef __cplusplus
 extern "C"
@@ -555,35 +555,29 @@ extern "C"
     } RTCNativeFrameKind;
 
     /**
-     * Keeps a pooled texture alive while WebRTC or a codec references it.
+     * Keeps an independently owned texture alive while WebRTC or a codec
+     * references it.
      *
-     * `context` is an opaque Rust `Arc<ID3D11Texture2D>` token. `retain`
-     * increments the strong count and `release` decrements it.
+     * `context` is an opaque Rust `Arc<hal::Texture>` token being transferred
+     * through C++. `release` is only used when C++ discards a frame before Rust
+     * takes ownership back with `Arc::from_raw`.
      */
     typedef struct
     {
         void *context;
-        void (*retain)(void *context);
         void (*release)(void *context);
-    } RTCVideoFrameLease;
+    } RTCVideoFrameOwner;
 
     /**
-     * A native frame backed by an `ID3D11Texture2D`.
+     * An opaque native frame backed by Rust-owned texture state.
      *
-     * Rust describes the texture it already owns; librtc takes its own reference
-     * and never reads the pixels. `device` and `object` are borrowed for the
-     * call; every consumer retains `texture_lease` before keeping the frame.
+     * C++ never interprets the texture. It only carries the opaque owner until
+     * Rust takes ownership back.
      */
     typedef struct
     {
         // Native storage kind.
         RTCNativeFrameKind kind;
-
-        // ID3D11Device that owns `object`. Required for D3D11 textures.
-        void *device;
-
-        // ID3D11Texture2D.
-        void *object;
 
         // Texture array slice to use as the frame.
         uint32_t array_index;
@@ -603,8 +597,8 @@ extern "C"
         // RTP clock timestamp. Video uses a 90 kHz clock.
         uint32_t rtp_timestamp;
 
-        // Pool lease shared by all consumers of this texture.
-        RTCVideoFrameLease texture_lease;
+        // Opaque owner shared by all consumers of this texture.
+        RTCVideoFrameOwner texture_owner;
     } RTCNativeVideoFrame;
 
     /**
@@ -1182,7 +1176,7 @@ extern "C"
                              const ICodecVideoCodecSettings *settings,
                              const ICodecVideoEncoderOptions *options);
         ICodecStatus (*encode)(ICodecVideoEncoder *self,
-                               const IVideoFrame *frame,
+                               IVideoFrame *frame,
                                const ICodecVideoFrameType *frame_types,
                                size_t frame_type_count);
         ICodecStatus (*next_encoded_image)(ICodecVideoEncoder *self, ICodecEncodedImage *out_image);
@@ -1601,7 +1595,7 @@ extern "C"
     /**
      * Sends one frame on a locally created video track.
      *
-     * `frame` and its native texture lease are borrowed only for this call.
+     * `frame` and its native texture owner are borrowed only for this call.
      * Returns false when the frame or lease is invalid.
      */
     LIBRTC_API bool rtc_add_video_track_frame(MediaStreamTrack *track, const IVideoFrame *frame);

@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    codec::{IDecoderFactoryHandle, IEncoderFactoryHandle, VideoCodecConfig, VideoCodecId},
+    codec::{IDecoderFactoryHandle, IEncoderFactoryHandle, RTCVideoCodecFactories, VideoCodecId},
     cxx::{BundelPolicy, IceTransportPolicy, RtcpMuxPolicy},
     description::{
         CreateDescriptionError, CreateDescriptionKind, RTCSessionDescription, SetDescriptionError,
@@ -281,7 +281,7 @@ impl fmt::Display for RTCFieldTrials {
 /// # Example
 ///
 /// ```no_run
-/// use rtc::{RTCConfigurationBuilder, RTCIceServerBuilder};
+/// use nictus_streaming::connection::{RTCConfigurationBuilder, RTCIceServerBuilder};
 ///
 /// let stun = RTCIceServerBuilder::default()
 ///     .set_urls(vec!["stun:stun.l.google.com:19302".into()])
@@ -494,27 +494,23 @@ impl RTCPeerConnection {
     /// Creates a peer connection.
     ///
     /// `observer` is called from WebRTC threads and must not block or call
-    /// back into the connection. `codecs` selects the encoder and decoder
-    /// independently; leave either side `None` when that video direction is
-    /// unused. Use [`codec::VideoCodecCatalog::available`] to discover which Rust
-    /// codecs this build can use. This call initializes librtc's SSL state when
+    /// back into the connection. `codecs` supplies caller-owned encoder and
+    /// decoder factories independently; leave either side `None` when that
+    /// video direction is unused. This call initializes librtc's SSL state when
     /// [`crate::initialize`] has not run. It does not install the log hook and
     /// does not check [`crate::ABI_VERSION`].
     ///
     /// # Errors
     ///
-    /// Returns [`RTCError::CodecUnavailable`] when an encoder codec is selected
-    /// without a usable Rust backend. Returns [`RTCError::CreateRTCFailed`]
-    /// when librtc cannot allocate or initialize the connection.
+    /// Returns [`RTCError::CreateRTCFailed`] when librtc cannot allocate or
+    /// initialize the connection.
     ///
     /// # Example
     ///
     /// ```no_run
-    /// use rtc::{
-    ///     RTCConfiguration,
-    ///     RTCError,
-    ///     RTCPeerConnection,
-    ///     codec::{VideoCodecConfig, VideoCodecId},
+    /// use nictus_streaming::{
+    ///     codec::RTCVideoCodecFactories,
+    ///     connection::{RTCConfiguration, RTCError, RTCPeerConnection},
     ///     observer::RTCPeerConnectionObserver,
     /// };
     ///
@@ -523,15 +519,18 @@ impl RTCPeerConnection {
     /// impl RTCPeerConnectionObserver for App {}
     ///
     /// fn main() -> Result<(), RTCError> {
-    ///     let codecs = VideoCodecConfig::symmetric(VideoCodecId::AV1);
-    ///     let pc = RTCPeerConnection::new(&RTCConfiguration::default(), codecs, App)?;
+    ///     let pc = RTCPeerConnection::new(
+    ///         &RTCConfiguration::default(),
+    ///         RTCVideoCodecFactories::default(),
+    ///         App,
+    ///     )?;
     ///     let _ = pc;
     ///     Ok(())
     /// }
     /// ```
     pub fn new<T>(
         config: &RTCConfiguration,
-        codecs: VideoCodecConfig,
+        codecs: RTCVideoCodecFactories,
         observer: T,
     ) -> Result<Self, RTCError>
     where
@@ -602,11 +601,7 @@ impl RTCPeerConnection {
             size: std::mem::size_of::<crate::cxx::RTCVideoCodecImplementation>(),
             encoder: codecs
                 .encoder
-                .map(|codec| {
-                    IEncoderFactoryHandle::create(codec, codecs.encoder_implementation)
-                        .ok_or(RTCError::CodecUnavailable(codec))
-                })
-                .transpose()?
+                .map(IEncoderFactoryHandle::create)
                 .unwrap_or(ptr::null_mut()),
             decoder: codecs
                 .decoder
