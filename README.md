@@ -38,6 +38,40 @@ The project focuses on making the latest frame visible as soon as possible rathe
 - Adaptive browser jitter-buffer control for changing network conditions
 - Real-time latency, frame, network, and input statistics
 
+## TODO List
+
+- [ ] Implement a mechanism for measuring actual local latency
+    - [ ] Create a standalone application that uses `winit` and `wgpu` to render a precisely configured window. The application should retrieve the current high-resolution system time, encode the current millisecond value into a specific visual pattern, and display this pattern within a window positioned at the very top of the screen. It is important to ensure that the rendered graphics are robust against information loss caused by low-bitrate encoding; a QR code is an excellent choice for this purpose.
+    - [ ] Once the rendered frame is received on the web client, the numerical data is decoded; simultaneously, a high-resolution timestamp is captured, and by comparing this against the timestamp of the rendered frame, the actual latency is determined.
+- [ ] Simulation of input devices
+    - [ ] The mouse scroll wheel is reversed.
+    - [ ] The game does not respond to simulated mouse and keyboard input.
+- [ ] Low latency
+    - [ ] Setting up a simulated packet loss and latency environment within an internal network.
+    - [ ] Make the WebRTC congestion control probes more aggressive—enabling faster ramp-up and ramp-down—and increase the frequency at which these probes are sent.
+        - Loss-based: Do not wait until significant packet loss occurs before reducing speed.
+        - Probe: Increase the aggressiveness of bandwidth probing
+        - Bandwidth Estimation: Accelerating the Convergence of Bandwidth Estimation
+        - RTT and Delay-based Congestion Control: Detecting Queuing Earlier
+        - Shorten the ALR detection interval and increase the detection frequency (or multiplier).
+        - Feedback frequency and controller update frequency
+- [ ] Video encode (Modify the rav1e source code)
+    - [ ] Increase the reference frame queue length, but do not bypass the RFC, to ensure the decoder remains able to decode the stream.
+    - [ ] Introduce dedicated, fixed-path pipelines tailored for specific use cases—such as gaming or desktop environments—by hardcoding particular encoding configurations and transmission links optimized for these scenarios (For example, a strategy for segmenting fixed content within game scenes based on perceptual criteria).
+        - Modify RDO (Rate-Distortion Optimization) and the distortion metric function.
+        - Optimized Blocking and Partition Search
+            - Content-aware partitioning
+            - Terminate pointless searches early
+            - Prioritize consistency between blocks
+        - Motion Estimation and Motion Compensation
+            - Global motion estimation
+            - Make more proactive use of historical motion data
+            - Optimizing the selection of reference frames
+        - Quantizer and Bit-Rate Allocation
+            - Transitioning from Frame-Level QP to Block-Level Delta Q
+            - Introduce time-domain stability constraints
+        - Therefore, it is best to implement block-level classification rather than enabling or disabling Screen Content Tools for the entire frame, as games may contain scenes that resemble a desktop environment—though not exclusively so.
+
 ## Architecture
 
 Nictus separates the central browser-facing service from the machines that capture and stream media.
