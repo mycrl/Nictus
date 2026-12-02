@@ -442,10 +442,29 @@ struct MediaSessionCaptureController {
 impl MediaSessionCaptureController {
     fn new(startup: MediaSessionCaptureStartup) -> Result<Self> {
         let (stop, receiver) = channel();
+        let (startup_tx, startup_rx) = channel();
         let worker = std::thread::Builder::new()
             .name("nictus-capture".to_owned())
-            .spawn(move || Self::run(receiver, startup))
+            .spawn(move || Self::run(receiver, startup, startup_tx))
             .map_err(MediaSessionError::CaptureWorker)?;
+
+        match startup_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(message)) => {
+                let _ = worker.join();
+
+                return Err(MediaSessionError::CaptureWorker(std::io::Error::other(
+                    message,
+                )));
+            }
+            Err(_) => {
+                let _ = worker.join();
+
+                return Err(MediaSessionError::CaptureWorker(std::io::Error::other(
+                    "capture worker exited before publishing startup",
+                )));
+            }
+        }
 
         Ok(Self {
             stop,
@@ -453,7 +472,11 @@ impl MediaSessionCaptureController {
         })
     }
 
-    fn run(receiver: std::sync::mpsc::Receiver<()>, startup: MediaSessionCaptureStartup) {
+    fn run(
+        receiver: std::sync::mpsc::Receiver<()>,
+        startup: MediaSessionCaptureStartup,
+        startup_tx: Sender<std::result::Result<(), String>>,
+    ) {
         let audio_capture = match start_audio_capture(
             startup.config.audio.as_ref(),
             startup.audio_track.as_ref(),
@@ -461,6 +484,7 @@ impl MediaSessionCaptureController {
         ) {
             Ok(capture) => capture,
             Err(error) => {
+                let _ = startup_tx.send(Err(error.to_string()));
                 startup.signaling.on_error(&error.to_string());
 
                 return;
@@ -478,6 +502,7 @@ impl MediaSessionCaptureController {
         ) {
             Ok(capture) => capture,
             Err(error) => {
+                let _ = startup_tx.send(Err(error.to_string()));
                 startup.signaling.on_error(&error.to_string());
 
                 return;
@@ -494,6 +519,7 @@ impl MediaSessionCaptureController {
             "capture session running; frames are gated until WebRTC connects"
         );
 
+        let _ = startup_tx.send(Ok(()));
         let _ = receiver.recv();
     }
 }
