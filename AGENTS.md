@@ -17,35 +17,35 @@ Applications can use the Rust native SDK and TypeScript browser SDK directly;
 ## Module Responsibilities
 
 - `apps/node`: loads `node.toml`, registers the host, maintains heartbeat and
-  reconnect, and runs each media session on its own thread. Media behavior is
-  delegated to `sdk/rust`.
+  reconnect, validates advertised codecs against the shared graphics device,
+  and runs each media session on its own thread. Media behavior is delegated to
+  `sdk/rust`.
 - `apps/router`: owns the single HTTP server and the browser/node WebSocket
   endpoints. It validates node capabilities, manages sessions, and caches
   preview snapshots.
 - `crates/gateway`: owns transport-neutral protorpc services, node/session
   signaling types, capability exchange, and public Rust/WASM conversions.
   Protobuf types stay private to the crate.
-- `crates/capture`: owns WGC, audio capture, frame limiting, frame sinks,
-  converted texture pools, keyed-mutex handling, and the generic pre-conversion
-  `TextureProcessor` hook.
-- `crates/convert`: owns libplacebo/D3D11 BGRA/RGBA to NV12 conversion and
-  FFmpeg audio conversion.
-- `crates/codec`: owns media frame types, codec probing, FFmpeg contexts, encoder
-  output, and packet/frame lifetime. It must not perform direct D3D11 COM work.
-- `crates/hal`: owns adapter/device selection, shared texture import,
-  `TextureLease`, keyed-mutex consumer access, and imported texture caches.
+- `crates/capture`: owns WGC and WASAPI capture, frame limiting, the capture
+  worker thread, and per-frame texture copies. WGC uses the caller-provided
+  shared graphics device/context.
+- `crates/hal`: owns the single D3D11 device and immediate context, GPU texture
+  wrappers, libplacebo conversion, NV12→I420 software conversion support, and
+  texture lifetime. Cross-device sharing is intentionally unsupported.
+- `crates/convert`: owns libplacebo D3D11 conversion and FFmpeg software
+  NV12→I420 conversion plus FFmpeg audio conversion.
+- `crates/codec`: owns media frame types, FFmpeg encoder contexts, hardware frame
+  setup, lazy RGB→NV12 conversion, packet output, and frame lifetime. It uses
+  `hal::Graphics`/`hal::Texture` and does not perform direct D3D11 COM work.
 - `crates/streaming`: owns librtc, PeerConnection/track objects, WebRTC codec
-  adapters, RTP submission, transport configuration, and the C ABI.
+  interfaces, RTP submission, transport configuration, and the C ABI. Concrete
+  encoder factories are injected by the caller.
 - `crates/input`: owns browser-to-host keyboard and mouse injection.
-- `crates/measurement`: owns optional GPU latency-marker rendering. It consumes
-  WGC textures through `capture::TextureProcessor` and returns replacement
-  textures. It must not own encoding or WebRTC.
-- `sdk/rust`: owns capture-backed `MediaSession`, signaling, tracks, input, and
-  SDK lifecycle. Feature `latency-measurement` separately wires measurement into
-  capture.
+- `sdk/rust`: owns the high-level `Nictus` instance, shared `Graphics`, concrete
+  FFmpeg codec catalog/factories, capture-backed `MediaSession`, signaling,
+  tracks, input, and SDK lifecycle.
 - `sdk/typescript`: owns browser Gateway integration, WebRTC sessions, media
-  stream delivery, input transport, statistics, adaptive jitter buffering, and
-  visual latency decoding.
+  stream delivery, input transport, statistics, and adaptive jitter buffering.
 - `apps/renderer`: binds SDK media to the DOM and implements UI. It must use node
   capabilities and real stats, never mock node or media data.
 
@@ -54,11 +54,13 @@ Applications can use the Rust native SDK and TypeScript browser SDK directly;
 Video:
 
 ```text
-WGC BGRA
+shared Graphics device/context
+  -> WGC BGRA
   -> FrameLimiter
-  -> optional latency TextureProcessor
-  -> BGRA/RGBA to NV12 conversion
-  -> Rust/FFmpeg encoder
+  -> owned BGRA Texture copy
+  -> WebRTC VideoAdapter frame drop
+  -> same-device BGRA/RGBA to NV12 conversion on demand
+  -> injected Rust/FFmpeg encoder factory
   -> WebRTC/RTP
   -> browser decode
   -> HTMLVideoElement
@@ -72,17 +74,7 @@ node.toml
   -> router node entry
   -> browser session request
   -> protorpc signaling
-  -> MediaSession
-```
-
-Measurement:
-
-```text
-node latency flag
-  -> replacement WGC texture with timestamp marker
-  -> browser requestVideoFrameCallback
-  -> marker decode
-  -> capture-to-display estimate
+  -> MediaSession using the node's shared Nictus graphics
 ```
 
 ## Critical Pitfalls
@@ -92,34 +84,58 @@ node latency flag
 - `FrameSink::on_frame` runs on the capture path and must return quickly. Do not
   queue frames, sleep, or block for input/network work.
 - Do not clone texture `Arc`s for logs, metrics, or temporary diagnostics.
-- The capture pool has eight slots. Reuse requires
-  `Arc::strong_count(texture) == 1` and a successfully acquired mutex.
-- Keyed mutex keys are fixed: producer acquires/releases `0`, consumer acquires/
-  releases `1`. Every acquire needs one matching release.
-- Preserve `take_texture_lease`. Never replace its retain in
-  `video_frame_from_raw` with `Arc::from_raw` or a borrowed-pointer takeover.
-- FFmpeg hardware frames retain the texture lease through `AVBufferRef`; the
-  final release occurs in `texture_free_callback`.
-- Do not add implicit GPU upload/download or hardware/software frame fallback.
-  Hardware frames are NV12 D3D11 textures; software frames are I420 planes.
+- WGC frame textures are valid only during `on_frame_arrived`. After rate
+  limiting, copy them with `Texture::copy_from_raw` before invoking the sink.
+- Capture, conversion, and hardware encoding must use the same
+  `Arc<hal::Graphics>`. Never copy a raw `ID3D11Texture2D` between devices.
+- `Graphics` enables D3D11 multithread protection because capture and encoder
+  threads share one immediate context. The libplacebo converter is additionally
+  serialized by its internal mutex.
+- `Texture` retains `Arc<Graphics>` and owns its COM texture independently.
+  Do not add a fixed texture-slot pool without first restoring explicit
+  lifetime and reclamation rules.
+- Native WebRTC frames carry an opaque Rust-owned texture owner. Ownership moves
+  from Rust to C++ and back into the Rust encoder. Only call `Arc::from_raw`
+  where the C ABI transfers ownership back; use `release_native_frame_owner`
+  when C++ discards a frame.
+- FFmpeg hardware frames retain the owned `Texture` through an `AVBufferRef`.
+  Its `D3D11FrameDescriptor` must remain alive until FFmpeg invokes
+  `texture_owner_free`.
+- Hardware capture requires a hardware encoder. Do not add an implicit GPU
+  upload/download or hardware/software fallback to the media path; the software
+  fallback's texture→I420 conversion is an explicit codec path only.
+- `Texture::texture_format` currently treats unknown formats as a programming
+  error. Validate new formats and extend the HAL mapping before passing them
+  through codec code.
 
 ### Timestamps and FFmpeg
 
 - `VideoFrame.timestamp_us` is absolute Unix microseconds.
 - RTP timestamps use the 90 kHz video clock.
 - FFmpeg PTS is derived with `timestamp_us * 90 / 1000`.
+- `MediaSessionVideoSink` anchors the WGC clock to Unix time and advances
+  repeated/non-monotonic WGC timestamps by at least one microsecond.
 - Use negative `AVERROR(EAGAIN)`, not positive `EAGAIN`.
 - When FFmpeg delays a packet, keep packet metadata matched to its source frame.
 - C++ must copy borrowed encoded bytes or finish `OnEncodedImage` before freeing
   the Rust encoded image.
+- Force the first frame after encoder initialization to be a keyframe. Keep
+  conversion errors, rate-control updates, and encoder release visible through
+  the `codec.lifecycle` diagnostic target.
 
 ### Threading, Locks, and Backpressure
 
 - Each node session uses a dedicated thread and current-thread Tokio runtime.
+- Each capture uses a dedicated WGC thread with its own WinRT apartment and
+  dispatcher queue. Session startup waits until capture has published its
+  control handles or returned an error.
 - Use `parking_lot` for normal synchronous locks. Use Tokio locks only when a
   guard must live across `.await`.
 - Do not hold codec, texture, or service locks across signaling/network waits.
 - Drop old/new frames instead of building stale latency queues.
+- WebRTC owns source-level frame dropping. Capture keeps its configured output
+  fps and publishes fixed-resolution native frames; `VideoAdapter` consumes the
+  aggregated sink wants and decides `should_send` before encoding.
 - Input is bounded and lower priority. Drop new input when full; never block
   media for input.
 - Stop capture before releasing tracks, data channels, peer connections, and
@@ -127,12 +143,20 @@ node latency flag
 
 ### Boundaries and Protocol
 
-- All D3D11 device/import/mutex work stays in capture or HAL.
+- All D3D11 device, texture, conversion, and lifetime work stays in HAL.
+- `crates/codec` may construct FFmpeg hardware contexts from the HAL device
+  handle, but must use HAL APIs for texture access and conversion.
+- `crates/streaming` must not depend on a concrete FFmpeg codec. Concrete
+  `IVideoEncoderFactory` implementations are injected through
+  `RTCVideoCodecFactories`; the reference SDK implementations live in
+  `sdk/rust/src/codec.rs`.
 - Gateway signaling uses protorpc streams; do not add another signaling socket.
 - Public gateway APIs use Rust serde types; generated protobuf types remain
   private.
 - A `crates/streaming/cxx/rtc.h` layout or semantic change updates both ABI
-  version constants.
+  version constants. They are currently version 19.
+- Node codecs are advertised only after probing implementations on the shared
+  `Graphics` device. Do not advertise a codec that has no usable encoder.
 - Resolutions and frame rates come from `node.toml`. Browser bitrate is a
   ceiling; WebRTC recommendations choose the active target.
 
@@ -174,12 +198,15 @@ Run scoped checks relevant to changed files:
 
 ```powershell
 cargo build -p nictus-node
-cargo clippy -p nictus-hal -p nictus-codec -p nictus-capture `
-  -p nictus-streaming -p nictus-node --all-targets -- -D warnings
+cargo clippy -p nictus-hal -p nictus-convert -p nictus-codec `
+  -p nictus-capture -p nictus-streaming -p nictus -p nictus-node `
+  --all-targets -- -D warnings
 yarn workspace @nictus/sdk typecheck
 yarn build:renderer
 ```
 
 Format changed C++ with repository `clang-format` and changed Rust with scoped
 `cargo fmt`. Do not proactively start services or run browser/device/audio/video
-validation; leave runtime checks to the user and report what remains.
+validation; leave runtime checks to the user and report what remains. If
+`crates/streaming/cxx/rtc.h` changes, also rebuild the native librtc bridge and
+`crates/gateway/dist` when its public bridge changes.
