@@ -662,7 +662,7 @@ mod logger {
         if let Ok(message) = unsafe { CStr::from_ptr(chars.as_ptr()) }.to_str() {
             let message = message.trim();
 
-            match unsafe { std::mem::transmute(level) } {
+            match unsafe { std::mem::transmute::<c_int, LoggerLevel>(level) } {
                 LoggerLevel::Verbose | LoggerLevel::Debug | LoggerLevel::Trace => {
                     tracing::debug!(target: "codec", "{message}");
                 }

@@ -642,9 +642,19 @@ impl AudioSink for MediaSessionAudioSink {
     }
 }
 
+#[derive(Default)]
+struct MediaSessionVideoTimestamps {
+    // The first delivered frame anchors the Windows Graphics Capture clock to
+    // the Unix clock used by WebRTC.
+    origin_us: Option<i64>,
+    // WGC may occasionally repeat a presentation timestamp. WebRTC rejects
+    // non-monotonic frames, so the last value is advanced by at least 1 us.
+    last_us: i64,
+}
+
 struct MediaSessionVideoSink {
     track: Arc<MediaStreamTrack<VideoTrack>>,
-    origin_us: Mutex<Option<i64>>,
+    timestamps: Mutex<MediaSessionVideoTimestamps>,
     failed: AtomicBool,
     signaling: Arc<dyn MediaSessionSignaling>,
     media_active: Arc<AtomicBool>,
@@ -672,12 +682,18 @@ impl FrameSink for MediaSessionVideoSink {
             .map(|duration| duration.as_micros() as i64)
             .unwrap_or_default();
 
-        let origin = {
-            let mut origin = self.origin_us.lock();
-            *origin.get_or_insert(now_us - frame.timestamp().as_micros() as i64)
+        let timestamp_us = {
+            let mut timestamps = self.timestamps.lock();
+
+            timestamps.last_us = ((*timestamps
+                .origin_us
+                .get_or_insert(now_us - frame.timestamp().as_micros() as i64))
+                + frame.timestamp().as_micros() as i64)
+                .max(timestamps.last_us.saturating_add(1));
+
+            timestamps.last_us
         };
 
-        let timestamp_us = origin + frame.timestamp().as_micros() as i64;
         let rtp_timestamp = ((timestamp_us.max(0) as u128 * 90) / 1000) as u32;
         let video = VideoFrame::d3d11(
             VideoFrameType::Delta,
@@ -731,7 +747,7 @@ fn start_screen_capture(
         graphics,
         MediaSessionVideoSink {
             track,
-            origin_us: Mutex::new(None),
+            timestamps: Mutex::new(MediaSessionVideoTimestamps::default()),
             failed: AtomicBool::new(false),
             signaling: signaling.clone(),
             media_active,

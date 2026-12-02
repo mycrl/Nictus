@@ -190,6 +190,7 @@ struct NictusVideoEncoder {
     encoder: Option<VideoEncoder>,
     pending_metadata: HashMap<i64, FrameMetadata>,
     last_metadata: Option<FrameMetadata>,
+    force_initial_keyframe: bool,
 }
 
 impl NictusVideoEncoder {
@@ -202,6 +203,7 @@ impl NictusVideoEncoder {
             encoder: None,
             pending_metadata: HashMap::new(),
             last_metadata: None,
+            force_initial_keyframe: false,
         }
     }
 
@@ -270,6 +272,7 @@ impl IVideoEncoder for NictusVideoEncoder {
         self.settings = Some(settings);
         self.pending_metadata.clear();
         self.last_metadata = None;
+        self.force_initial_keyframe = true;
 
         tracing::info!(
             target: "codec.lifecycle",
@@ -294,12 +297,21 @@ impl IVideoEncoder for NictusVideoEncoder {
             ))
         })?;
 
-        if types.contains(&VideoFrameType::Key) {
+        if self.force_initial_keyframe {
+            frame.ty = VideoFrameType::Key;
+
+            tracing::debug!(
+                target: "codec.lifecycle",
+                implementation = self.codec.codec_name(),
+                "forcing initial video keyframe"
+            );
+        } else if types.contains(&VideoFrameType::Key) {
             frame.ty = VideoFrameType::Key;
         } else if !types.is_empty() {
             frame.ty = VideoFrameType::Delta;
         }
 
+        self.force_initial_keyframe = false;
         let metadata = FrameMetadata {
             rtp_timestamp: frame.rtp_timestamp,
             capture_timestamp_us: frame.timestamp_us.min(i64::MAX as u64) as i64,
@@ -431,6 +443,7 @@ impl IVideoEncoder for NictusVideoEncoder {
 
         self.pending_metadata.clear();
         self.last_metadata = None;
+        self.force_initial_keyframe = false;
     }
 }
 
