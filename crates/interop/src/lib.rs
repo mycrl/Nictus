@@ -12,6 +12,7 @@ use gateway::{
     RTCSessionDescriptionType as GatewayDescriptionType, VideoCodec as GatewayVideoCodec,
     VideoResolution as GatewayVideoResolution, VideoSettings as GatewayVideoSettings,
 };
+
 use streaming::{
     VideoResolution, VideoSettings,
     codec::VideoCodecId,

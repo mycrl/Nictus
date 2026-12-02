@@ -14,6 +14,7 @@ use axum::{
     extract::WebSocketUpgrade,
     routing::{MethodRouter, get},
 };
+
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use nictus::{
     gateway::server::{NodeTransport, Service, serve_browser_control, serve_node_control},
@@ -24,6 +25,7 @@ use nictus::{
         transport::{IOStream, Transport},
     },
 };
+
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_yamux::{Config, Control, Session as YamuxSession};
 

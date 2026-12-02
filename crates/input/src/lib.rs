@@ -35,6 +35,7 @@ use std::mem::size_of;
 
 pub use keyboard::{Key, KeyState, KeyboardEvent, ScanCode, VirtualKey};
 pub use mouse::{ButtonState, MouseButton, MouseEvent};
+
 use serde::{Deserialize, Serialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
 

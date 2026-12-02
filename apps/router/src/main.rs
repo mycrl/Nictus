@@ -13,8 +13,7 @@ use tokio::net::TcpListener;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing_subscriber::EnvFilter;
 
-use crate::service::Service;
-use crate::transport::GatewayServer;
+use crate::{service::Service, transport::GatewayServer};
 
 #[derive(Debug, Parser)]
 #[command(

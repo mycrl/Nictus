@@ -135,6 +135,7 @@ pub enum MediaSessionError {
 pub type Result<T> = std::result::Result<T, MediaSessionError>;
 
 /// Full configuration for one media session.
+#[derive(Debug)]
 pub struct MediaSessionConfig {
     /// Display selected for capture.
     pub monitor: MonitorInfo,
@@ -210,21 +211,31 @@ impl MediaSessionConfig {
         codec: VideoCodecId,
         graphics: &Arc<Graphics>,
     ) -> Result<()> {
-        if let Some(implementation) = self.encoder_implementation {
-            if matches!(implementation, EncoderImplementation::Fallback(_)) {
-                return Err(MediaSessionError::HardwareEncoderRequired);
-            }
-
-            return Ok(());
+        if self.encoder_implementation.is_some_and(|implementation| {
+            matches!(implementation, EncoderImplementation::Fallback(_))
+        }) {
+            return Err(MediaSessionError::HardwareEncoderRequired);
         }
 
-        self.encoder_implementation = VideoCodecCatalog::encoder_implementations(codec, graphics)
-            .into_iter()
-            .find(|implementation| !matches!(implementation, EncoderImplementation::Fallback(_)));
+        if self.encoder_implementation.is_none() {
+            self.encoder_implementation =
+                VideoCodecCatalog::encoder_implementations(codec, graphics)
+                    .into_iter()
+                    .find(|implementation| {
+                        !matches!(implementation, EncoderImplementation::Fallback(_))
+                    });
+        }
 
         if self.encoder_implementation.is_none() {
             return Err(MediaSessionError::HardwareEncoderRequired);
         }
+
+        tracing::info!(
+            target: "codec.lifecycle",
+            codec = ?codec,
+            encoder = ?self.encoder_implementation,
+            "video encoder selected"
+        );
 
         Ok(())
     }
@@ -394,6 +405,13 @@ impl MediaSession {
 
 impl Drop for MediaSession {
     fn drop(&mut self) {
+        tracing::info!(
+            target: "nictus",
+            session_id = %self.session.id,
+            input = self.input.is_some(),
+            "dropping media session; stopping input before capture and WebRTC teardown"
+        );
+
         if let Some(input) = &self.input {
             input.lock().stop();
         }
@@ -467,9 +485,13 @@ impl MediaSessionCaptureController {
         };
 
         let _captures = (audio_capture, screen_capture);
+
         tracing::info!(
-            target: "nictus",
-            "media capture warmed before WebRTC connected"
+            target: "capture",
+            config = ?startup.config,
+            video = ?startup.video,
+            audio = startup.audio_track.is_some(),
+            "capture session running; frames are gated until WebRTC connects"
         );
 
         let _ = receiver.recv();
@@ -479,10 +501,16 @@ impl MediaSessionCaptureController {
 impl Drop for MediaSessionCaptureController {
     fn drop(&mut self) {
         let _ = self.stop.send(());
-
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+
+        tracing::info!(
+            target: "capture",
+            "capture session worker stopped; audio and screen capture resources released"
+        );
+
+        // Matching audio and screen capture owners were dropped by the worker.
     }
 }
 
@@ -545,10 +573,14 @@ impl MediaSessionInputChannels {
                         Ok(message) => {
                             if let Err(error) = input.send(&message) {
                                 tracing::warn!(%error, "failed to inject browser input");
+
+                                continue;
                             }
                         }
                         Err(error) => {
                             tracing::warn!(%error, "invalid browser input message");
+
+                            continue;
                         }
                     }
                 }
@@ -622,6 +654,7 @@ impl MediaSessionVideoSink {
     fn fail(&self, message: &str) {
         if !self.failed.swap(true, Ordering::AcqRel) {
             tracing::error!("{message}");
+
             self.signaling.on_error(message);
         }
     }
@@ -773,6 +806,15 @@ where
     config.validate(&session)?;
     config.select_hardware_encoder(session.settings.codec.into_streaming(), &graphics)?;
 
+    tracing::info!(
+        target: "nictus",
+        session_id = %session.id,
+        config = ?config,
+        video = ?session.settings,
+        ice_servers = session.ice_servers.len(),
+        "starting media session"
+    );
+
     let signaling: Arc<dyn MediaSessionSignaling> = Arc::new(signaling);
     let input = config
         .input_enabled
@@ -866,6 +908,14 @@ where
         },
     )
     .await?;
+
+    tracing::info!(
+        target: "nictus",
+        session_id = %session.id,
+        video = ?session.settings,
+        encoder = ?encoder_implementation,
+        "media session started"
+    );
 
     Ok(MediaSession {
         session,

@@ -301,16 +301,29 @@ impl AudioCapture {
                         Ok(ProcessResult::Stopped) => active = false,
                         Err(error) => {
                             tracing::error!(%error, "FFmpeg audio conversion failed");
+
                             active = false;
                         }
                     }
                 },
                 |error| {
                     tracing::error!(%error, "WASAPI loopback stream failed");
+
+                    // The stream owns its recovery; the session error path
+                    // receives failures raised while opening or starting it.
                 },
                 None,
             )
             .map_err(|error| AudioCaptureError::Device(error.to_string()))?;
+
+        tracing::info!(
+            target: "capture",
+            options = ?options,
+            input_rate,
+            input_channels,
+            chunk_frames = frame_frames,
+            "system audio capture configured"
+        );
 
         Ok(Self {
             stream,
@@ -331,6 +344,8 @@ impl AudioCapture {
 
         self.running = true;
 
+        tracing::info!(target: "capture", "system audio capture started");
+
         Ok(())
     }
 
@@ -345,6 +360,8 @@ impl AudioCapture {
             .map_err(|error| AudioCaptureError::Device(error.to_string()))?;
 
         self.running = false;
+
+        tracing::info!(target: "capture", "system audio capture stopped");
 
         Ok(())
     }

@@ -697,6 +697,11 @@ impl RTCPeerConnection {
 
 impl Drop for RTCPeerConnection {
     fn drop(&mut self) {
+        tracing::info!(
+            target: "rtc",
+            "dropping WebRTC peer connection; clearing tracks and closing the native peer"
+        );
+
         self.clear_tracks();
 
         unsafe { crate::cxx::rtc_close_peer_connection(self.raw.cast_mut()) };

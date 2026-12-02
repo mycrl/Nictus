@@ -715,6 +715,14 @@ impl Drop for VideoEncoder {
         // Freeing the codec context first releases any references it owns to
         // hw_frames_ctx. The underlying hardware buffers are then released by
         // the remaining fields exactly once.
+
+        tracing::debug!(
+            target: "codec.lifecycle",
+            implementation = self.options.codec.codec_name(),
+            options = ?self.options,
+            "releasing FFmpeg video encoder resources"
+        );
+
         if !self.context.is_null() {
             unsafe {
                 avcodec_free_context(&mut self.context);

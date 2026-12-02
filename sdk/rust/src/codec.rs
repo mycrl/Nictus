@@ -161,6 +161,13 @@ impl IVideoEncoderFactory for NictusVideoEncoderFactory {
             )));
         }
 
+        tracing::info!(
+            target: "codec.lifecycle",
+            codec = ?self.codec,
+            implementation = self.codec.codec_name(),
+            "WebRTC video encoder instance created"
+        );
+
         Ok(Box::new(NictusVideoEncoder::new(
             self.codec,
             self.codec_id,
@@ -216,7 +223,16 @@ impl NictusVideoEncoder {
             },
             self.graphics.clone(),
         )
-        .map_err(encoder_error)
+        .map_err(|error| {
+            tracing::error!(
+                target: "codec.lifecycle",
+                implementation = self.codec.codec_name(),
+                %error,
+                "failed to initialize video encoder backend"
+            );
+
+            encoder_error(error)
+        })
     }
 }
 
@@ -254,6 +270,13 @@ impl IVideoEncoder for NictusVideoEncoder {
         self.settings = Some(settings);
         self.pending_metadata.clear();
         self.last_metadata = None;
+
+        tracing::info!(
+            target: "codec.lifecycle",
+            implementation = self.codec.codec_name(),
+            settings = ?settings,
+            "video encoder initialized"
+        );
 
         Ok(())
     }
@@ -329,6 +352,14 @@ impl IVideoEncoder for NictusVideoEncoder {
             return Ok(());
         };
 
+        tracing::debug!(
+            target: "codec.lifecycle",
+            implementation = self.codec.codec_name(),
+            parameters = ?parameters,
+            settings = ?settings,
+            "video rate control requested"
+        );
+
         let bitrate = if parameters.bitrate == 0 {
             parameters.target_bitrate
         } else {
@@ -346,24 +377,73 @@ impl IVideoEncoder for NictusVideoEncoder {
         let max_bitrate = settings.max_bitrate.max(min_bitrate);
         let bitrate = bitrate.clamp(min_bitrate, max_bitrate);
 
-        settings.start_bitrate = bitrate;
-        settings.max_framerate = fps;
-        self.settings = Some(settings);
-
         if let Some(encoder) = self.encoder.as_mut() {
             encoder
                 .set_rates(bitrate, max_bitrate, fps)
-                .map_err(encoder_error)?;
+                .map_err(|error| {
+                    tracing::error!(
+                        target: "codec.lifecycle",
+                        implementation = self.codec.codec_name(),
+                        bitrate,
+                        max_bitrate,
+                        fps,
+                        %error,
+                        "failed to update video encoder rates"
+                    );
+
+                    encoder_error(error)
+                })?;
         }
 
         let _ = parameters.bandwidth;
+
+        if settings.start_bitrate != bitrate || settings.max_framerate != fps {
+            settings.start_bitrate = bitrate;
+            settings.max_framerate = fps;
+
+            tracing::debug!(
+                target: "codec.lifecycle",
+                implementation = self.codec.codec_name(),
+                parameters = ?parameters,
+                settings = ?settings,
+                rc_buffer_bytes = settings.start_bitrate / 8,
+                backend_active = self.encoder.is_some(),
+                "video encoder rate configuration updated"
+            );
+        }
+
+        self.settings = Some(settings);
 
         Ok(())
     }
 
     fn release(&mut self) {
-        self.encoder = None;
+        if self.encoder.take().is_some() {
+            tracing::info!(
+                target: "codec.lifecycle",
+                implementation = self.codec.codec_name(),
+                settings = ?self.settings,
+                "video encoder released with pending packet metadata"
+            );
+
+            // Pending output metadata no longer has a backend that can consume it.
+        }
+
         self.pending_metadata.clear();
         self.last_metadata = None;
+    }
+}
+
+impl Drop for NictusVideoEncoder {
+    fn drop(&mut self) {
+        if self.encoder.is_some() {
+            tracing::info!(
+                target: "codec.lifecycle",
+                implementation = self.codec.codec_name(),
+                "dropping live video encoder without explicit release"
+            );
+
+            // The backend field is released immediately after this hook returns.
+        }
     }
 }

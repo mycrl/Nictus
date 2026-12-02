@@ -12,16 +12,17 @@ use protorpc::{
     result::{IoResult, RpcError},
     transport::{IOStream, Transport},
 };
-use tokio_stream::wrappers::UnboundedReceiverStream;
-use tokio_yamux::{Config, Control, Session as YamuxSession};
-use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::*};
-use wasm_bindgen_futures::spawn_local;
-use web_sys::{CustomEvent, CustomEventInit, Event, EventTarget};
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
+
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_yamux::{Config, Control, Session as YamuxSession};
+use wasm_bindgen::{JsCast, JsValue, closure::Closure, prelude::*};
+use wasm_bindgen_futures::spawn_local;
+use web_sys::{CustomEvent, CustomEventInit, Event, EventTarget};
 
 use crate::{BrowserSessionMessage, SessionParams, SessionServerMessage, Signal, proto};
 

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use nictus::{
@@ -7,7 +9,6 @@ use nictus::{
     hal::Graphics,
     session::{MediaSession, MediaSessionConfig, MediaSessionSignaling, MediaSessionState},
 };
-use std::sync::Arc;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 

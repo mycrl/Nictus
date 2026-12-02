@@ -30,6 +30,7 @@ use windows::{
     },
     core::Result as WindowsResult,
 };
+
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiError, GraphicsCaptureApiHandler},
     frame::Frame,
@@ -40,6 +41,7 @@ use windows_capture::{
         GraphicsCaptureItemType, MinimumUpdateIntervalSettings, SecondaryWindowSettings,
     },
 };
+
 use windows_future::AsyncActionCompletedHandler;
 
 use crate::{CaptureError, Result};
@@ -274,6 +276,7 @@ impl Capture {
             rate: self.rate.clone(),
             graphics: self.graphics.clone(),
         };
+
         let worker = CaptureWorker {
             monitor: self.monitor,
             graphics: self.graphics.clone(),
@@ -283,6 +286,15 @@ impl Capture {
         };
 
         self.control = Some(worker.start()?);
+
+        tracing::info!(
+            target: "capture",
+            output_fps = self.output_fps(),
+            cursor = self.cursor,
+            draw_border = self.draw_border,
+            "Windows Graphics Capture started"
+        );
+
         Ok(())
     }
 
@@ -294,7 +306,11 @@ impl Capture {
 
         control
             .stop()
-            .map_err(|error| CaptureError::Stop(error.to_string()))
+            .map_err(|error| CaptureError::Stop(error.to_string()))?;
+
+        tracing::info!(target: "capture", "Windows Graphics Capture stopped");
+
+        Ok(())
     }
 
     /// Stops capture and consumes the session.
@@ -307,7 +323,15 @@ impl Capture {
     /// The next captured frame can be delivered immediately. Excess frames are
     /// dropped before the texture copy and sink.
     pub fn set_output_fps(&self, output_fps: f64) -> Result<()> {
-        self.rate.set_fps(output_fps)
+        self.rate.set_fps(output_fps)?;
+
+        tracing::info!(
+            target: "capture",
+            output_fps,
+            "Windows Graphics Capture output rate updated"
+        );
+
+        Ok(())
     }
 
     /// Returns the configured maximum output FPS.
@@ -364,6 +388,7 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
             self.graphics.clone(),
             frame.as_raw_texture(),
         )?);
+
         let captured = CapturedFrame { texture, timestamp };
         let sink = self.sink.clone();
 
@@ -444,8 +469,10 @@ impl CaptureWorker {
     ) -> std::result::Result<(), GraphicsCaptureApiError<CaptureHandlerError>> {
         let _apartment =
             Apartment::initialize().map_err(|_| GraphicsCaptureApiError::FailedToInitWinRT)?;
+
         let controller = unsafe { CreateDispatcherQueueController(dispatcher_queue_options()) }
             .map_err(|_| GraphicsCaptureApiError::FailedToCreateDispatcherQueueController)?;
+
         let thread_id = unsafe { GetCurrentThreadId() };
         let result = Arc::new(Mutex::new(None));
         let callback = Arc::new(Mutex::new(CaptureHandler::from_flags(self.flags)));
@@ -459,6 +486,7 @@ impl CaptureWorker {
 
                 GraphicsCaptureApiError::ItemConvertFailed
             })?;
+
         let monitor = HMONITOR(self.monitor.raw_hmonitor());
         let item = unsafe { interop.CreateForMonitor(monitor) }.map_err(|error| {
             tracing::error!(
@@ -470,6 +498,7 @@ impl CaptureWorker {
 
             GraphicsCaptureApiError::ItemConvertFailed
         })?;
+
         let item = GraphicsCaptureItemType::Monitor((item, self.monitor.monitor));
         let mut capture = GraphicsCaptureApi::new(
             self.graphics.device().clone(),

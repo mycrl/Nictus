@@ -175,6 +175,18 @@ impl Graphics {
     }
 }
 
+impl Drop for Graphics {
+    fn drop(&mut self) {
+        tracing::info!(
+            target: "graphics",
+            "dropping shared D3D11 graphics, immediate context, and conversion resources"
+        );
+
+        // The COM device/context and converter are released by their own
+        // fields immediately after this Drop implementation returns.
+    }
+}
+
 /// Pixel format accepted or produced by [`Texture`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureFormat {

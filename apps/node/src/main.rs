@@ -37,7 +37,10 @@ struct Args {
     config: PathBuf,
 
     /// Tracing filter.
-    #[arg(long, default_value = "node=info")]
+    #[arg(
+        long,
+        default_value = "nictus=info,capture=info,nictus_capture=warn,codec=warn,codec.lifecycle=info,graphics=info,rtc=info,node=info"
+    )]
     log_filter: String,
 }
 
