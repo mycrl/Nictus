@@ -5,12 +5,12 @@
 //  Created by Mr.Panda on 2023/2/21.
 //
 
+#include "video_track.h"
 #include "api/video/i420_buffer.h"
 #include "lifecycle.h"
 #include "peer_connection_resources.h"
 #include "rtc_internal.h"
 #include "thread.h"
-#include "video_track.h"
 
 /* IVideoSource */
 
@@ -22,11 +22,8 @@ void IVideoSource::AddOrUpdateSink(webrtc::VideoSinkInterface<webrtc::VideoFrame
         return;
     }
 
-    // The adapter decides which frames to keep, so it has to see the sink's
-    // requirements. Without this every frame after the first is dropped.
-    _video_adapter.OnSinkWants(wants);
-
     _broadcaster.AddOrUpdateSink(sink, wants);
+    _video_adapter.OnSinkWants(_broadcaster.wants());
 }
 
 void IVideoSource::RemoveSink(webrtc::VideoSinkInterface<webrtc::VideoFrame> *sink)
@@ -37,6 +34,7 @@ void IVideoSource::RemoveSink(webrtc::VideoSinkInterface<webrtc::VideoFrame> *si
     }
 
     _broadcaster.RemoveSink(sink);
+    _video_adapter.OnSinkWants(_broadcaster.wants());
 }
 
 void IVideoSource::AddFrame(const webrtc::VideoFrame &original_frame)
@@ -115,12 +113,22 @@ webrtc::VideoFrame IVideoSource::_ScaleFrame(const webrtc::VideoFrame &original_
 AdaptFrameResult IVideoSource::_AdaptFrameResolution(const webrtc::VideoFrame &frame)
 {
     AdaptFrameResult ret;
+    ret.should_send = _video_adapter.AdaptFrameResolution(frame.width(),
+                                                          frame.height(),
+                                                          frame.timestamp_us() * 1000,
+                                                          &ret.cropped_width,
+                                                          &ret.cropped_height,
+                                                          &ret.width,
+                                                          &ret.height);
+    if (!ret.should_send)
+    {
+        return ret;
+    }
+
     if (frame.video_frame_buffer()->type() == webrtc::VideoFrameBuffer::Type::kNative)
     {
-        // The configured profile owns the native resolution. QualityScaler
-        // still adjusts bitrate and frame rate, but resize is performed by the
-        // hardware frame producer rather than on the CPU.
-        ret.should_send = true;
+        // Native frames follow WebRTC's frame-rate decision, while the capture
+        // profile continues to own the texture dimensions.
         ret.cropped_width = frame.width();
         ret.cropped_height = frame.height();
         ret.width = frame.width();
@@ -129,13 +137,6 @@ AdaptFrameResult IVideoSource::_AdaptFrameResolution(const webrtc::VideoFrame &f
         return ret;
     }
 
-    ret.should_send = _video_adapter.AdaptFrameResolution(frame.width(),
-                                                          frame.height(),
-                                                          frame.timestamp_us() * 1000,
-                                                          &ret.cropped_width,
-                                                          &ret.cropped_height,
-                                                          &ret.width,
-                                                          &ret.height);
     ret.resize = ret.height != frame.height() || ret.width != frame.width();
     return ret;
 }
