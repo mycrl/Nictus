@@ -44,7 +44,7 @@ The project focuses on making the latest frame visible as soon as possible rathe
     - [ ] Create a standalone application that uses `winit` and `wgpu` to render a precisely configured window. The application should retrieve the current high-resolution system time, encode the current millisecond value into a specific visual pattern, and display this pattern within a window positioned at the very top of the screen. It is important to ensure that the rendered graphics are robust against information loss caused by low-bitrate encoding; a QR code is an excellent choice for this purpose.
     - [ ] Once the rendered frame is received on the web client, the numerical data is decoded; simultaneously, a high-resolution timestamp is captured, and by comparing this against the timestamp of the rendered frame, the actual latency is determined.
 - [ ] Simulation of input devices
-    - [ ] The mouse scroll wheel is reversed.
+    - [x] The mouse scroll wheel is reversed.
     - [ ] The game does not respond to simulated mouse and keyboard input.
 - [ ] Low latency
     - [ ] Setting up a simulated packet loss and latency environment within an internal network.
