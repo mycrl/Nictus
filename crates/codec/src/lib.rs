@@ -284,7 +284,7 @@ impl VideoCodec {
         match self {
             Self::Nvidia(VideoCodecType::Encoder(VideoCodecId::H264)) => &[
                 ("preset", "p4"),
-                ("tune", "ll"),
+                ("tune", "ull"),
                 ("zerolatency", "1"),
                 ("delay", "0"),
                 ("rc", "cbr"),
@@ -300,7 +300,7 @@ impl VideoCodec {
             ],
             Self::Nvidia(VideoCodecType::Encoder(VideoCodecId::AV1)) => &[
                 ("preset", "p4"),
-                ("tune", "ll"),
+                ("tune", "ull"),
                 ("zerolatency", "1"),
                 ("delay", "0"),
                 ("rc", "cbr"),
