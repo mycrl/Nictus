@@ -15,7 +15,7 @@
 //! use nictus_input::{Input, InputMessage, Key, KeyState, VirtualKey};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let input = Input;
+//! let input = Input::default();
 //! input.send(&InputMessage::Keyboard(
 //!     Key::Virtual(VirtualKey::new(0x57)).event(KeyState::Down),
 //! ))?;
@@ -88,17 +88,51 @@ impl InputMessage {
 
 /// Injects messages received from the renderer.
 ///
-/// The injector is stateless and can be shared across threads. It does not own
-/// a worker thread or queue.
+/// Normalized pointer coordinates are mapped into this desktop rectangle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputBounds {
+    /// Left edge in Windows virtual-desktop coordinates.
+    pub left: i32,
+    /// Top edge in Windows virtual-desktop coordinates.
+    pub top: i32,
+    /// Width in desktop pixels.
+    pub width: u32,
+    /// Height in desktop pixels.
+    pub height: u32,
+}
+
+impl InputBounds {
+    /// Creates pointer bounds for one monitor or window region.
+    pub const fn new(left: i32, top: i32, width: u32, height: u32) -> Self {
+        Self {
+            left,
+            top,
+            width,
+            height,
+        }
+    }
+}
+
+/// The injector can be shared across threads. It does not own a worker thread
+/// or queue.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Input;
+pub struct Input {
+    bounds: Option<InputBounds>,
+}
 
 impl Input {
+    /// Creates an injector that confines absolute pointer coordinates to `bounds`.
+    pub const fn new(bounds: InputBounds) -> Self {
+        Self {
+            bounds: Some(bounds),
+        }
+    }
+
     /// Injects one message already deserialized by serde at the RTC boundary.
     pub fn send(&self, message: &InputMessage) -> Result<()> {
         match message {
             InputMessage::Keyboard(event) => keyboard::send(*event),
-            InputMessage::Mouse(event) => mouse::send(*event),
+            InputMessage::Mouse(event) => mouse::send(*event, self.bounds),
         }
     }
 }
@@ -113,6 +147,10 @@ pub enum InputError {
     /// The renderer sent malformed or incompatible MessagePack.
     #[error("invalid input message: {0}")]
     InvalidMessage(#[from] rmp_serde::decode::Error),
+
+    /// A Windows cursor API failed while constraining pointer movement.
+    #[error("Windows cursor operation failed: {0}")]
+    Windows(#[from] windows::core::Error),
 
     /// `SendInput` accepted only part of the batch.
     ///

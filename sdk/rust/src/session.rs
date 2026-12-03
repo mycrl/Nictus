@@ -21,7 +21,7 @@ use capture::{
 
 use gateway::{RTCSessionDescription as GatewayDescription, Session, Signal};
 use hal::Graphics;
-use input::{Input, InputMessage};
+use input::{Input, InputBounds, InputMessage};
 use interop::{IntoGateway, IntoStreaming};
 use parking_lot::Mutex;
 use streaming::{
@@ -580,15 +580,16 @@ struct MediaSessionInputChannels {
 }
 
 impl MediaSessionInputChannels {
-    fn new() -> Result<Self> {
+    fn new(monitor: &MonitorInfo) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = sync_channel::<Vec<u8>>(INPUT_QUEUE);
         let worker_stop = stop.clone();
+        let bounds = InputBounds::new(monitor.left, monitor.top, monitor.width, monitor.height);
 
         std::thread::Builder::new()
             .name("nictus-input".to_owned())
             .spawn(move || {
-                let input = Input;
+                let input = Input::new(bounds);
 
                 while !worker_stop.load(Ordering::Acquire) {
                     let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(100)) else {
@@ -860,7 +861,7 @@ where
     let signaling: Arc<dyn MediaSessionSignaling> = Arc::new(signaling);
     let input = config
         .input_enabled
-        .then(MediaSessionInputChannels::new)
+        .then(|| MediaSessionInputChannels::new(&config.monitor))
         .transpose()?
         .map(|input| Arc::new(Mutex::new(input)));
 

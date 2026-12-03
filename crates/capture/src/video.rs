@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use windows::{
     Graphics::Capture::GraphicsCaptureItem,
     Win32::{
-        Graphics::Gdi::HMONITOR,
+        Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
         System::{
             Threading::GetCurrentThreadId,
             WinRT::{
@@ -84,6 +84,10 @@ pub struct MonitorInfo {
     pub width: u32,
     /// Current vertical resolution.
     pub height: u32,
+    /// Left edge in Windows virtual-desktop coordinates.
+    pub left: i32,
+    /// Top edge in Windows virtual-desktop coordinates.
+    pub top: i32,
     /// Current display refresh rate.
     pub refresh_rate: u32,
     /// Whether this is the primary display.
@@ -101,14 +105,30 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
         .map(|(index, monitor)| {
             let device_name = monitor.device_name()?;
             let name = monitor.name().unwrap_or_else(|_| device_name.clone());
+            let mut bounds = MONITORINFO {
+                cbSize: u32::try_from(mem::size_of::<MONITORINFO>()).unwrap(),
+                ..MONITORINFO::default()
+            };
+            if unsafe {
+                !GetMonitorInfoW(HMONITOR(monitor.as_raw_hmonitor()), &mut bounds).as_bool()
+            } {
+                return Err(windows_capture::monitor::Error::FailedToGetMonitorInfo.into());
+            }
+
+            let width = u32::try_from(bounds.rcMonitor.right - bounds.rcMonitor.left)
+                .map_err(|_| windows_capture::monitor::Error::FailedToGetMonitorInfo)?;
+            let height = u32::try_from(bounds.rcMonitor.bottom - bounds.rcMonitor.top)
+                .map_err(|_| windows_capture::monitor::Error::FailedToGetMonitorInfo)?;
 
             Ok(MonitorInfo {
                 id: MonitorId { monitor },
                 index: index + 1,
                 name,
                 device_name,
-                width: monitor.width()?,
-                height: monitor.height()?,
+                width,
+                height,
+                left: bounds.rcMonitor.left,
+                top: bounds.rcMonitor.top,
                 refresh_rate: monitor.refresh_rate()?,
                 primary: primary == Some(monitor),
             })

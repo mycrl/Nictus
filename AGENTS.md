@@ -138,6 +138,9 @@ node.toml
   aggregated sink wants and decides `should_send` before encoding.
 - Input is bounded and lower priority. Drop new input when full; never block
   media for input.
+- Input absolute coordinates are constrained to the active capture monitor's
+  desktop rectangle. Relative pointer deltas are clamped to the same monitor.
+  Browser wheel `deltaY` is inverted at the Windows injection boundary.
 - Stop capture before releasing tracks, data channels, peer connections, and
   frames. Call `nictus::shutdown()` only after all librtc objects are gone.
 
