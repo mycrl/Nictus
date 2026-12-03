@@ -497,9 +497,13 @@ impl Drop for AVOptions {
 struct TypedAVFrame(*mut AVFrame);
 
 impl TypedAVFrame {
-    fn new() -> Option<Self> {
+    fn new_ok_else<E, T: FnOnce() -> E>(func: T) -> Result<Self, E> {
         let ptr = unsafe { av_frame_alloc() };
-        if ptr.is_null() { None } else { Some(Self(ptr)) }
+        if ptr.is_null() {
+            Err(func())
+        } else {
+            Ok(Self(ptr))
+        }
     }
 
     fn as_mut(&mut self) -> &mut AVFrame {
