@@ -40,7 +40,8 @@ Applications can use the Rust native SDK and TypeScript browser SDK directly;
 - `crates/streaming`: owns librtc, PeerConnection/track objects, WebRTC codec
   interfaces, RTP submission, transport configuration, and the C ABI. Concrete
   encoder factories are injected by the caller.
-- `crates/input`: owns browser-to-host keyboard and mouse injection.
+- `crates/input`: owns browser-to-host keyboard and mouse injection, including
+  the USB/IP virtual HID server used by usbip-win2.
 - `sdk/rust`: owns the high-level `Nictus` instance, shared `Graphics`, concrete
   FFmpeg codec catalog/factories, capture-backed `MediaSession`, signaling,
   tracks, input, and SDK lifecycle.
@@ -138,6 +139,12 @@ node.toml
   aggregated sink wants and decides `should_send` before encoding.
 - Input is bounded and lower priority. Drop new input when full; never block
   media for input.
+- `crates/input` starts a loopback USB/IP server, exports one HID keyboard/mouse
+  device, and invokes `usbip.exe` to attach it. Report `1` is keyboard input and
+  report `2` is relative mouse input. Relative reports are sent unchanged so
+  Windows pointer acceleration does not desynchronize an internal position.
+  Absolute mouse events use `SetCursorPos` inside the capture bounds. Release
+  held keys and buttons and detach the USB/IP port before shutdown.
 - Input absolute coordinates are constrained to the active capture monitor's
   desktop rectangle. Relative pointer deltas are clamped to the same monitor.
   Browser wheel `deltaY` is inverted at the Windows injection boundary.

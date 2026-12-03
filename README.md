@@ -93,6 +93,8 @@ The TypeScript SDK builds on the browser-facing protocol and exposes higher-leve
 
 Use the native Rust SDK to build custom Windows capture and streaming hosts. Use the TypeScript SDK to build browser clients with WebRTC media, remote input, and connection statistics. The included applications demonstrate one complete way to combine those pieces, but they are not required.
 
+See [BUILD.md](BUILD.md) for the complete Windows toolchain and build instructions.
+
 ## Design Principles
 
 - Keep the newest frame moving instead of accumulating old frames

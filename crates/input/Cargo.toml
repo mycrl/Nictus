@@ -3,12 +3,15 @@ name = "nictus-input"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Low-latency Windows keyboard and mouse injection through SendInput"
+description = "Low-latency Windows keyboard and mouse injection"
 
 [target.'cfg(windows)'.dependencies]
 rmp-serde = "1.3"
 serde = { version = "1.0", features = ["derive"] }
+tracing = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
+usbip = "0.9"
 windows = { workspace = true, features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

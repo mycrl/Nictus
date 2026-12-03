@@ -27,7 +27,10 @@ use parking_lot::Mutex;
 use streaming::{
     channel::{RTCDataChannel, Sink, SinkListener},
     codec::RTCVideoCodecFactories,
-    connection::{RTCBitrateSettings, RTCConfigurationBuilder, RTCFieldTrials, RTCPeerConnection},
+    connection::{
+        RTCBitrateSettings, RTCConfigurationBuilder, RTCFieldTrial, RTCFieldTrials,
+        RTCPeerConnection,
+    },
     cxx::PeerConnectionState,
     description::RTCIceCandidate,
     observer::RTCPeerConnectionObserver,
@@ -85,6 +88,10 @@ pub enum MediaSessionError {
     /// The input worker thread could not be started.
     #[error("input worker failed: {0}")]
     InputWorker(#[from] std::io::Error),
+
+    /// The configured input backend could not be initialized or used.
+    #[error("input backend failed: {0}")]
+    Input(#[from] input::InputError),
 
     /// The capture controller thread could not be started.
     #[error("capture worker failed: {0}")]
@@ -147,7 +154,10 @@ pub struct MediaSessionConfig {
     ///
     /// `None` or `Some(0)` keeps WebRTC's default.
     pub pacer_burst_interval_ms: Option<u32>,
-    /// Optional WebRTC field trials applied when creating the peer connection.
+    /// WebRTC field trials applied when creating the peer connection.
+    ///
+    /// The SDK default prioritizes frame dropping over queue growth and enables
+    /// faster bandwidth probing after congestion clears.
     pub field_trials: Option<RTCFieldTrials>,
     /// Optional send-side bandwidth constraints.
     pub bitrate_settings: Option<RTCBitrateSettings>,
@@ -169,12 +179,27 @@ impl MediaSessionConfig {
             audio: None,
             ice_candidate_pool_size: 4,
             pacer_burst_interval_ms: None,
-            field_trials: None,
+            field_trials: Some(Self::default_field_trials()),
             bitrate_settings: None,
             encoder_implementation: None,
             cursor: true,
             draw_border: false,
             input_enabled: false,
+        }
+    }
+
+    fn default_field_trials() -> RTCFieldTrials {
+        RTCFieldTrials {
+            congestion_window_queue_size_ms: Some(250),
+            congestion_window_min_bitrate_bps: Some(30_000),
+            congestion_window_drop_frame: Some(true),
+            alr_probing: Some(true),
+            bwe_rapid_recovery_experiment: Some(true),
+            custom: vec![RTCFieldTrial {
+                name: "WebRTC-AddPacingToCongestionWindowPushback".to_owned(),
+                value: "Enabled".to_owned(),
+            }],
+            ..RTCFieldTrials::default()
         }
     }
 
@@ -585,12 +610,11 @@ impl MediaSessionInputChannels {
         let (sender, receiver) = sync_channel::<Vec<u8>>(INPUT_QUEUE);
         let worker_stop = stop.clone();
         let bounds = InputBounds::new(monitor.left, monitor.top, monitor.width, monitor.height);
+        let mut input = Input::new(bounds)?;
 
         std::thread::Builder::new()
             .name("nictus-input".to_owned())
             .spawn(move || {
-                let input = Input::new(bounds);
-
                 while !worker_stop.load(Ordering::Acquire) {
                     let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(100)) else {
                         continue;
@@ -611,7 +635,8 @@ impl MediaSessionInputChannels {
                         }
                     }
                 }
-            })?;
+            })
+            .map_err(MediaSessionError::InputWorker)?;
 
         Ok(Self {
             sender,
