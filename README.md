@@ -13,10 +13,6 @@
     <img src="https://img.shields.io/github/license/mycrl/Nictus?style=flat-square"/>
     <img src="https://img.shields.io/github/stars/mycrl/Nictus?style=flat-square"/>
 </div>
-<br/>
-<div align="center">
-    <img src="./docs/latency.png" alt="Nictus connection latency"/>
-</div>
 
 ---
 
