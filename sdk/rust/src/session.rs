@@ -20,7 +20,7 @@ use capture::{
 };
 
 use gateway::{RTCSessionDescription as GatewayDescription, Session, Signal};
-use hal::Graphics;
+use hal::{DEFAULT_VIDEO_SLOT_COUNT, Graphics, TextureFormat, TextureSlots};
 use input::{Input, InputBounds, InputMessage};
 use interop::{IntoGateway, IntoStreaming};
 use parking_lot::Mutex;
@@ -757,7 +757,8 @@ impl FrameSink for MediaSessionVideoSink {
             rtp_timestamp,
         );
 
-        if !self.track.add_frame(&video) {
+        let accepted = self.track.add_frame(&video);
+        if !accepted {
             self.fail("WebRTC rejected the D3D11 video frame");
         }
     }
@@ -794,9 +795,17 @@ fn start_screen_capture(
     signaling: &Arc<dyn MediaSessionSignaling>,
     media_active: Arc<AtomicBool>,
 ) -> Result<Capture> {
+    let slots = Arc::new(TextureSlots::new(
+        graphics,
+        video.resolution.width,
+        video.resolution.height,
+        TextureFormat::NV12,
+        DEFAULT_VIDEO_SLOT_COUNT,
+    )?);
+
     let mut capture = Capture::new_with_options(
         monitor.id,
-        graphics,
+        slots,
         MediaSessionVideoSink {
             track,
             timestamps: Mutex::new(MediaSessionVideoTimestamps::default()),

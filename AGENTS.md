@@ -26,12 +26,13 @@ Applications can use the Rust native SDK and TypeScript browser SDK directly;
 - `crates/gateway`: owns transport-neutral protorpc services, node/session
   signaling types, capability exchange, and public Rust/WASM conversions.
   Protobuf types stay private to the crate.
-- `crates/capture`: owns WGC and WASAPI capture, frame limiting, the capture
-  worker thread, and per-frame texture copies. WGC uses the caller-provided
-  shared graphics device/context.
+- `crates/capture`: owns `windows-capture` WGC and WASAPI capture, frame
+  limiting, the capture worker thread, and immediate conversion into HAL
+  texture slots.
 - `crates/hal`: owns the single D3D11 device and immediate context, GPU texture
-  wrappers, libplacebo conversion, NV12→I420 software conversion support, and
-  texture lifetime. Cross-device sharing is intentionally unsupported.
+  wrappers, reusable capture texture slots, libplacebo conversion, NV12→I420
+  software conversion support, and texture lifetime. Cross-device sharing is
+  intentionally unsupported.
 - `crates/convert`: owns libplacebo D3D11 conversion and FFmpeg software
   NV12→I420 conversion plus FFmpeg audio conversion.
 - `crates/codec`: owns media frame types, FFmpeg encoder contexts, hardware frame
@@ -58,9 +59,8 @@ Video:
 shared Graphics device/context
   -> WGC BGRA
   -> FrameLimiter
-  -> owned BGRA Texture copy
+  -> libplacebo scale/convert directly into an NV12 texture slot
   -> WebRTC VideoAdapter frame drop
-  -> same-device BGRA/RGBA to NV12 conversion on demand
   -> injected Rust/FFmpeg encoder factory
   -> WebRTC/RTP
   -> browser decode
@@ -85,8 +85,18 @@ node.toml
 - `FrameSink::on_frame` runs on the capture path and must return quickly. Do not
   queue frames, sleep, or block for input/network work.
 - Do not clone texture `Arc`s for logs, metrics, or temporary diagnostics.
+- `windows-capture` exposes the original WGC texture through
+  `Frame::as_raw_texture`; it does not copy frames internally.
 - WGC frame textures are valid only during `on_frame_arrived`. After rate
-  limiting, copy them with `Texture::copy_from_raw` before invoking the sink.
+  limiting, render directly into a HAL texture slot before invoking the sink.
+- `TextureSlots::prepare` reserves a slot with an atomic CAS before conversion.
+  The returned `Texture` owns one slot through `Arc<Slot>` and releases it only
+  by the final `Texture` Drop. Callers never acquire or release slots separately.
+- If every slot is occupied, drop the newest WGC frame before conversion. Never
+  wait, queue, or evict an in-flight texture.
+- Capture, conversion, and encoding use the same Graphics immediate context.
+  D3D11 command ordering provides synchronization; do not add a per-frame GPU
+  query or blocking wait to the Texture handoff path.
 - Capture, conversion, and hardware encoding must use the same
   `Arc<hal::Graphics>`. Never copy a raw `ID3D11Texture2D` between devices.
 - `Graphics` enables D3D11 multithread protection because capture and encoder
@@ -99,9 +109,20 @@ node.toml
   from Rust to C++ and back into the Rust encoder. Only call `Arc::from_raw`
   where the C ABI transfers ownership back; use `release_native_frame_owner`
   when C++ discards a frame.
+- Do not manually `AddRef()` a `webrtc::RefCountedObject` immediately before
+  returning it through `webrtc::scoped_refptr<T>(raw)`. The scoped pointer
+  constructor already adds a reference. A duplicate reference keeps the
+  `NativeVideoFrameBuffer` alive forever, which in turn pins its Rust texture
+  owner and permanently consumes a slot.
 - FFmpeg hardware frames retain the owned `Texture` through an `AVBufferRef`.
   Its `D3D11FrameDescriptor` must remain alive until FFmpeg invokes
   `texture_owner_free`.
+- When handing a D3D11 device or immediate context to FFmpeg, transfer a
+  separately retained COM reference. FFmpeg releases both pointers when it
+  destroys `AVD3D11VADeviceContext`.
+- The leading layout of the Rust D3D11 frame descriptor must match
+  `AVD3D11FrameDescriptor`: the texture pointer followed by a pointer-sized
+  index. FFmpeg reads those fields directly; a `u32` index is incorrect on x64.
 - Hardware capture requires a hardware encoder. Do not add an implicit GPU
   upload/download or hardware/software fallback to the media path; the software
   fallback's texture→I420 conversion is an explicit codec path only.
@@ -132,7 +153,8 @@ node.toml
   control handles or returned an error.
 - Use `parking_lot` for normal synchronous locks. Use Tokio locks only when a
   guard must live across `.await`.
-- Do not hold codec, texture, or service locks across signaling/network waits.
+- Do not hold codec, texture, slot, or service locks across signaling/network
+  waits.
 - Drop old/new frames instead of building stale latency queues.
 - WebRTC owns source-level frame dropping. Capture keeps its configured output
   fps and publishes fixed-resolution native frames; `VideoAdapter` consumes the

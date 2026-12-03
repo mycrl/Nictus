@@ -18,6 +18,9 @@
 //! # Ok::<(), nictus_hal::GraphicsError>(())
 //! ```
 
+mod texture_slots;
+
+pub use texture_slots::{DEFAULT_VIDEO_SLOT_COUNT, TextureSlots};
 pub use windows;
 
 use std::{ffi::c_void, mem::ManuallyDrop, sync::Arc};
@@ -78,6 +81,10 @@ pub enum GraphicsError {
     /// A software frame cannot be produced for the requested texture.
     #[error("texture cannot be converted to an I420 software frame")]
     InvalidSoftwareFrame,
+
+    /// Texture-slot dimensions, format, or count are invalid.
+    #[error("invalid texture-slot configuration")]
+    InvalidTextureSlotConfiguration,
 }
 
 /// The single D3D11 device shared by capture, conversion, and encoding.
@@ -138,6 +145,7 @@ impl Graphics {
                 .iter()
                 .position(|character| *character == 0)
                 .unwrap_or(description.Description.len());
+
             tracing::info!(
                 target: "graphics",
                 adapter = %String::from_utf16_lossy(&description.Description[..name_len]),
@@ -172,6 +180,16 @@ impl Graphics {
     pub fn retain_device_handle(&self) -> *mut c_void {
         let device = ManuallyDrop::new(self.device.clone());
         device.as_raw().cast()
+    }
+
+    /// Returns a retained native immediate-context handle for transfer to
+    /// FFmpeg.
+    ///
+    /// The caller owns one strong reference and must release it exactly once.
+    /// FFmpeg's D3D11 hardware-device context releases the context when freed.
+    pub fn retain_context_handle(&self) -> *mut c_void {
+        let context = ManuallyDrop::new(self.context.clone());
+        context.as_raw().cast()
     }
 }
 
@@ -222,107 +240,25 @@ pub struct FrameBuffer {
     pub height: u32,
 }
 
-/// An independently owned D3D11 texture tied to one [`Graphics`] device.
+/// A lease on one texture owned by a [`TextureSlots`] pool.
 pub struct Texture {
-    graphics: Arc<Graphics>,
-    texture: ID3D11Texture2D,
-    description: D3D11_TEXTURE2D_DESC,
+    slot: Arc<texture_slots::Slot>,
 }
 
 impl Texture {
-    /// Creates an owned wrapper for a borrowed D3D11 texture pointer.
-    ///
-    /// This adds one COM reference and does not take ownership of the pointer
-    /// supplied by the caller. The source texture must remain valid for the
-    /// duration of this call.
-    ///
-    /// # Safety
-    ///
-    /// `raw` must be null or point to a valid `ID3D11Texture2D` on
-    /// `graphics`.
-    pub unsafe fn from_raw(
-        graphics: Arc<Graphics>,
-        raw: *mut std::ffi::c_void,
-    ) -> Result<Self, GraphicsError> {
-        if raw.is_null() {
-            return Err(GraphicsError::TextureCreationFailed);
-        }
-
-        let source = ManuallyDrop::new(unsafe { ID3D11Texture2D::from_raw(raw) });
-        if unsafe { source.GetDevice()? }.as_raw() != graphics.device().as_raw() {
-            return Err(GraphicsError::DeviceMismatch);
-        }
-
-        let mut description = D3D11_TEXTURE2D_DESC::default();
-        unsafe {
-            source.GetDesc(&mut description);
-        }
-
-        Ok(Self {
-            graphics,
-            texture: (*source).clone(),
-            description,
-        })
-    }
-
-    /// Copies a capture-owned texture into a new texture owned by `graphics`.
-    ///
-    /// The operation is a GPU-only `CopyResource` on the shared immediate
-    /// context. The returned texture remains valid independently of the source.
-    pub fn copy_from_raw(
-        graphics: Arc<Graphics>,
-        raw: &ID3D11Texture2D,
-    ) -> Result<Self, GraphicsError> {
-        let source_device = unsafe { raw.GetDevice()? };
-        if source_device.as_raw() != graphics.device().as_raw() {
-            return Err(GraphicsError::DeviceMismatch);
-        }
-
-        let mut description = D3D11_TEXTURE2D_DESC::default();
-        unsafe {
-            raw.GetDesc(&mut description);
-        }
-
-        description.MipLevels = 1;
-        description.ArraySize = 1;
-        description.Usage = D3D11_USAGE_DEFAULT;
-        description.BindFlags |= D3D11_BIND_SHADER_RESOURCE.0 as u32;
-        description.CPUAccessFlags = 0;
-        description.MiscFlags = 0;
-
-        let mut texture = None;
-        unsafe {
-            graphics
-                .device()
-                .CreateTexture2D(&description, None, Some(&mut texture))?;
-        }
-
-        let texture = texture.ok_or(GraphicsError::TextureCreationFailed)?;
-        unsafe {
-            graphics.context().CopyResource(&texture, raw);
-            graphics.context().Flush();
-        }
-
-        Ok(Self {
-            graphics,
-            texture,
-            description,
-        })
-    }
-
     /// Returns the shared graphics device that owns this texture.
     pub fn graphics(&self) -> &Arc<Graphics> {
-        &self.graphics
+        &self.slot.graphics
     }
 
     /// Returns the underlying D3D11 texture.
     pub fn as_raw(&self) -> &ID3D11Texture2D {
-        &self.texture
+        &self.slot.texture
     }
 
     /// Returns the native D3D11 texture pointer.
     pub fn raw_handle(&self) -> *mut std::ffi::c_void {
-        self.texture.as_raw().cast()
+        self.slot.texture.as_raw().cast()
     }
 
     /// Converts this texture directly into a D3D11 texture borrowed through a
@@ -338,17 +274,18 @@ impl Texture {
         }
 
         let target = ManuallyDrop::new(unsafe { ID3D11Texture2D::from_raw(target) });
-        if unsafe { target.GetDevice()? }.as_raw() != self.graphics.device().as_raw() {
+        if unsafe { target.GetDevice()? }.as_raw() != self.slot.graphics.device().as_raw() {
             return Err(GraphicsError::DeviceMismatch);
         }
 
-        self.graphics
+        self.slot
+            .graphics
             .converter
             .lock()
-            .convert(&self.texture, &target)?;
+            .convert(&self.slot.texture, &target)?;
 
         unsafe {
-            self.graphics.context.Flush();
+            self.slot.graphics.context.Flush();
         }
 
         Ok(())
@@ -364,12 +301,13 @@ impl Texture {
             return Err(GraphicsError::InvalidSoftwareFrame);
         }
 
+        let graphics = &self.slot.graphics;
         let source = match self.texture_format() {
             TextureFormat::BGRA | TextureFormat::RGBA => {
                 let target = {
                     let mut texture = None;
                     unsafe {
-                        self.graphics.device.CreateTexture2D(
+                        graphics.device.CreateTexture2D(
                             &D3D11_TEXTURE2D_DESC {
                                 Width: width,
                                 Height: height,
@@ -395,21 +333,22 @@ impl Texture {
                     texture.ok_or(GraphicsError::TextureCreationFailed)?
                 };
 
-                self.graphics
+                graphics
                     .converter
                     .lock()
-                    .convert(&self.texture, &target)?;
+                    .convert(&self.slot.texture, &target)?;
 
                 unsafe {
-                    self.graphics.context.Flush();
+                    graphics.context.Flush();
                 }
 
                 target
             }
             TextureFormat::NV12
-                if self.description.Width == width && self.description.Height == height =>
+                if self.slot.description.Width == width
+                    && self.slot.description.Height == height =>
             {
-                self.texture.clone()
+                self.slot.texture.clone()
             }
             TextureFormat::NV12 => return Err(GraphicsError::InvalidSoftwareFrame),
         };
@@ -417,7 +356,7 @@ impl Texture {
         let staging = {
             let mut texture = None;
             unsafe {
-                self.graphics.device.CreateTexture2D(
+                graphics.device.CreateTexture2D(
                     &D3D11_TEXTURE2D_DESC {
                         Width: width,
                         Height: height,
@@ -442,12 +381,12 @@ impl Texture {
         };
 
         unsafe {
-            self.graphics.context.CopyResource(&staging, &source);
+            graphics.context.CopyResource(&staging, &source);
         }
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
-            self.graphics
+            graphics
                 .context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
         }
@@ -457,7 +396,7 @@ impl Texture {
         let height_usize = height as usize;
         if row_pitch < width_usize || mapped.pData.is_null() {
             unsafe {
-                self.graphics.context.Unmap(&staging, 0);
+                graphics.context.Unmap(&staging, 0);
             }
 
             return Err(GraphicsError::InvalidSoftwareFrame);
@@ -467,11 +406,12 @@ impl Texture {
             .checked_mul(height_usize)
             .and_then(|size| size.checked_add(row_pitch.checked_mul(height_usize / 2)?))
             .ok_or(GraphicsError::InvalidSoftwareFrame)?;
+
         let mapped_len = (mapped.DepthPitch as usize).max(required);
         let data = unsafe {
             let data = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), mapped_len).to_vec();
 
-            self.graphics.context.Unmap(&staging, 0);
+            graphics.context.Unmap(&staging, 0);
 
             data
         };
@@ -486,26 +426,34 @@ impl Texture {
 
     /// Returns the texture width in pixels.
     pub fn width(&self) -> u32 {
-        self.description.Width
+        self.slot.description.Width
     }
 
     /// Returns the texture height in pixels.
     pub fn height(&self) -> u32 {
-        self.description.Height
+        self.slot.description.Height
     }
 
     /// Returns the texture DXGI format.
     pub fn format(&self) -> DXGI_FORMAT {
-        self.description.Format
+        self.slot.description.Format
     }
 
     /// Returns the recognized Nictus texture format.
     pub fn texture_format(&self) -> TextureFormat {
-        match self.description.Format {
+        match self.slot.description.Format {
             DXGI_FORMAT_NV12 => TextureFormat::NV12,
             DXGI_FORMAT_R8G8B8A8_UNORM => TextureFormat::RGBA,
             DXGI_FORMAT_B8G8R8A8_UNORM => TextureFormat::BGRA,
-            _ => unimplemented!("unsupports texture format"),
+            _ => unimplemented!("unsupported texture format"),
         }
+    }
+}
+
+impl Drop for Texture {
+    fn drop(&mut self) {
+        self.slot
+            .occupied
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 }

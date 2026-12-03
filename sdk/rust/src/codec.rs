@@ -311,14 +311,17 @@ impl IVideoEncoder for NictusVideoEncoder {
             frame.ty = VideoFrameType::Delta;
         }
 
-        self.force_initial_keyframe = false;
         let metadata = FrameMetadata {
             rtp_timestamp: frame.rtp_timestamp,
             capture_timestamp_us: frame.timestamp_us.min(i64::MAX as u64) as i64,
         };
 
         let pts = (u128::from(frame.timestamp_us) * 90 / 1000).min(i64::MAX as u128) as i64;
+
+        // force encoder busy
         let _ = encoder.encode(frame).map_err(encoder_error)?;
+
+        self.force_initial_keyframe = false;
         self.pending_metadata.insert(pts, metadata);
         self.last_metadata = Some(metadata);
 

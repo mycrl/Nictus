@@ -54,7 +54,6 @@ webrtc::scoped_refptr<NativeVideoFrameBuffer> NativeVideoFrameBuffer::Create(int
     }
 
     auto *buffer = new webrtc::RefCountedObject<NativeVideoFrameBuffer>(width, height);
-    buffer->AddRef();
     return webrtc::scoped_refptr<NativeVideoFrameBuffer>(buffer);
 }
 

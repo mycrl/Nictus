@@ -5,12 +5,9 @@
 //! Shared media frames and low-latency video encoding/decoding for D3D11
 //! textures and system memory.
 //!
-//! Hardware encoding accepts BGRA, RGBA, or NV12 [`Texture`] surfaces from
-//! `nictus-hal`. If a frame is still RGB, [`VideoEncoder::encode`] converts and
-//! scales it into a new NV12 texture on the same D3D11 device. The frame retains
-//! that texture through FFmpeg's `AVBufferRef` until the encoder releases it.
+//! Hardware encoding accepts NV12 [`Texture`] surfaces from `nictus-hal`.
 //! Software encoding accepts a shared YUV420P byte buffer with explicit row
-//! strides, or converts a D3D11 texture into I420 through `nictus-hal`. This
+//! strides or downloads a D3D11 texture into I420 through `nictus-hal`. This
 //! crate never performs direct D3D11 COM operations.
 //!
 //! Runtime probing reports FFmpeg encoder availability without creating an
@@ -61,10 +58,10 @@
 //!
 //!     loop {
 //!         match encoder.next_packet()? {
-//!             Poll::Ready(packet) => {
+//!             Poll::Ready(Some(packet)) => {
 //!                 let _encoded_bytes = packet.bytes();
 //!             }
-//!             Poll::Pending => break,
+//!             Poll::Ready(None) | Poll::Pending => break,
 //!         }
 //!     }
 //!
@@ -72,6 +69,7 @@
 //! }
 //! ```
 
+/// FFmpeg-backed video encoder implementations.
 pub mod encoder;
 
 use std::{
@@ -83,7 +81,7 @@ use std::{
 
 use ffmpeg_sys_next::{
     AV_PKT_FLAG_KEY, AVDictionary, AVFrame, AVPacket, av_dict_free, av_dict_set, av_frame_alloc,
-    av_frame_free, av_log_set_callback, av_packet_unref,
+    av_frame_free, av_frame_unref, av_log_set_callback, av_packet_unref,
 };
 
 use hal::Texture;
@@ -181,8 +179,8 @@ pub struct VideoFrame {
 impl VideoFrame {
     /// Creates a D3D11-backed frame.
     ///
-    /// The encoder accepts BGRA or RGBA at any size, or NV12 at the configured
-    /// output size.
+    /// Hardware encoders require NV12 at the configured output size. The
+    /// software fallback can also download other supported texture formats.
     pub fn d3d11(
         ty: VideoFrameType,
         texture: Arc<Texture>,
@@ -403,6 +401,7 @@ impl VideoCodec {
 /// use std::sync::Arc;
 /// use hal::Graphics;
 ///
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let graphics = Arc::new(Graphics::new()?);
 /// let probe = RuntimeCodecProbe::new(graphics);
 /// let codecs = probe.probe(
@@ -410,6 +409,8 @@ impl VideoCodec {
 /// );
 ///
 /// assert!(!codecs.is_empty());
+/// # Ok(())
+/// # }
 /// ```
 pub struct RuntimeCodecProbe {
     graphics: Arc<hal::Graphics>,
@@ -501,16 +502,24 @@ impl TypedAVFrame {
         if ptr.is_null() { None } else { Some(Self(ptr)) }
     }
 
-    fn frame_mut(&mut self) -> &mut AVFrame {
+    fn as_mut(&mut self) -> &mut AVFrame {
         unsafe { &mut *self.0 }
     }
 
-    fn frame(&self) -> &AVFrame {
+    fn as_ref(&self) -> &AVFrame {
         unsafe { &*self.0 }
     }
 
     fn as_ptr(&self) -> *mut AVFrame {
         self.0
+    }
+
+    fn clear(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                av_frame_unref(self.0);
+            }
+        }
     }
 }
 
@@ -549,7 +558,7 @@ impl<'a> PacketRef<'a> {
     /// # use nictus_codec::{PacketRef, VideoEncoder};
     /// # use std::task::Poll;
     /// # fn example(encoder: &mut VideoEncoder) -> Result<(), Box<dyn std::error::Error>> {
-    /// if let Poll::Ready(packet) = encoder.next_packet()? {
+    /// if let Poll::Ready(Some(packet)) = encoder.next_packet()? {
     ///     let bytes = packet.bytes();
     ///     assert!(bytes.len() <= 8 * 1024 * 1024);
     /// }
@@ -571,7 +580,7 @@ impl<'a> PacketRef<'a> {
     /// # use nictus_codec::VideoEncoder;
     /// # use std::task::Poll;
     /// # fn example(encoder: &mut VideoEncoder) -> Result<(), Box<dyn std::error::Error>> {
-    /// if let Poll::Ready(packet) = encoder.next_packet()? {
+    /// if let Poll::Ready(Some(packet)) = encoder.next_packet()? {
     ///     let _is_keyframe = packet.is_keyframe();
     /// }
     /// # Ok(())
@@ -588,7 +597,7 @@ impl<'a> PacketRef<'a> {
     /// # use nictus_codec::VideoEncoder;
     /// # use std::task::Poll;
     /// # fn example(encoder: &mut VideoEncoder) -> Result<(), Box<dyn std::error::Error>> {
-    /// if let Poll::Ready(packet) = encoder.next_packet()? {
+    /// if let Poll::Ready(Some(packet)) = encoder.next_packet()? {
     ///     let _pts = packet.pts();
     /// }
     /// # Ok(())

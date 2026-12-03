@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hal::{Graphics, Texture};
+use hal::{Texture, TextureSlots};
 use parking_lot::Mutex;
 use windows::{
     Graphics::Capture::GraphicsCaptureItem,
@@ -136,24 +136,24 @@ pub fn list_monitors() -> Result<Vec<MonitorInfo>> {
         .collect()
 }
 
-/// One independently owned captured texture.
+/// One captured frame backed by a slot-pool lease.
 pub struct CapturedFrame {
     texture: Arc<Texture>,
     timestamp: Duration,
 }
 
 impl CapturedFrame {
-    /// Returns the retained BGRA texture.
+    /// Returns the converted target texture.
     pub fn texture(&self) -> &Arc<Texture> {
         &self.texture
     }
 
-    /// Returns the captured width in pixels.
+    /// Returns the target width in pixels.
     pub fn width(&self) -> u32 {
         self.texture.width()
     }
 
-    /// Returns the captured height in pixels.
+    /// Returns the target height in pixels.
     pub fn height(&self) -> u32 {
         self.texture.height()
     }
@@ -167,8 +167,8 @@ impl CapturedFrame {
 
 /// Receives captured frames directly from the Windows capture thread.
 ///
-/// `on_frame` is called after rate limiting and the GPU copy. It must return
-/// quickly and must not block.
+/// `on_frame` is called after rate limiting and direct GPU conversion into a
+/// slot texture. It must return quickly and must not block.
 pub trait FrameSink: Send + Sync + 'static {
     /// Handles one independently owned captured frame.
     fn on_frame(&self, frame: &CapturedFrame);
@@ -204,13 +204,13 @@ impl Default for CaptureOptions {
     }
 }
 
-/// A display capture session sharing one Nictus graphics device.
+/// A display capture session using one reusable texture-slot pool.
 ///
 /// ```no_run
 /// use std::sync::Arc;
 ///
 /// use nictus_capture::{Capture, CapturedFrame, FrameSink, list_monitors};
-/// use hal::Graphics;
+/// use hal::{Graphics, TextureFormat, TextureSlots};
 ///
 /// struct Sink;
 ///
@@ -222,8 +222,15 @@ impl Default for CaptureOptions {
 ///
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let graphics = Arc::new(Graphics::new()?);
+/// let slots = Arc::new(TextureSlots::new(
+///     graphics,
+///     1920,
+///     1080,
+///     TextureFormat::NV12,
+///     8,
+/// )?);
 /// let monitor = list_monitors()?.into_iter().next().ok_or("no monitor")?;
-/// let mut capture = Capture::new(monitor.id, graphics, Arc::new(Sink), 60.0)?;
+/// let mut capture = Capture::new(monitor.id, slots, Arc::new(Sink), 60.0)?;
 /// capture.start()?;
 /// capture.set_output_fps(30.0)?;
 /// capture.stop()?;
@@ -232,7 +239,7 @@ impl Default for CaptureOptions {
 /// ```
 pub struct Capture {
     monitor: MonitorId,
-    graphics: Arc<Graphics>,
+    slots: Arc<TextureSlots>,
     sink: Arc<dyn FrameSink>,
     rate: Arc<RateControl>,
     cursor: bool,
@@ -244,7 +251,7 @@ impl Capture {
     /// Creates a paused capture session for one monitor.
     pub fn new<S>(
         monitor: MonitorId,
-        graphics: Arc<Graphics>,
+        slots: Arc<TextureSlots>,
         sink: S,
         output_fps: f64,
     ) -> Result<Self>
@@ -253,7 +260,7 @@ impl Capture {
     {
         Self::new_with_options(
             monitor,
-            graphics,
+            slots,
             sink,
             CaptureOptions {
                 output_fps,
@@ -265,7 +272,7 @@ impl Capture {
     /// Creates a paused capture session with explicit capture options.
     pub fn new_with_options<S>(
         monitor: MonitorId,
-        graphics: Arc<Graphics>,
+        slots: Arc<TextureSlots>,
         sink: S,
         options: CaptureOptions,
     ) -> Result<Self>
@@ -274,7 +281,7 @@ impl Capture {
     {
         Ok(Self {
             monitor,
-            graphics,
+            slots,
             sink: Arc::new(sink),
             rate: Arc::new(RateControl::new(options.output_fps)?),
             cursor: options.cursor,
@@ -294,12 +301,12 @@ impl Capture {
         let flags = HandlerFlags {
             sink: self.sink.clone(),
             rate: self.rate.clone(),
-            graphics: self.graphics.clone(),
+            slots: self.slots.clone(),
         };
 
         let worker = CaptureWorker {
             monitor: self.monitor,
-            graphics: self.graphics.clone(),
+            slots: self.slots.clone(),
             flags,
             cursor: self.cursor,
             draw_border: self.draw_border,
@@ -310,6 +317,9 @@ impl Capture {
         tracing::info!(
             target: "capture",
             output_fps = self.output_fps(),
+            output_width = self.slots.width(),
+            output_height = self.slots.height(),
+            slot_count = self.slots.capacity(),
             cursor = self.cursor,
             draw_border = self.draw_border,
             "Windows Graphics Capture started"
@@ -341,7 +351,7 @@ impl Capture {
     /// Changes the maximum output FPS for the running session.
     ///
     /// The next captured frame can be delivered immediately. Excess frames are
-    /// dropped before the texture copy and sink.
+    /// dropped before texture-slot conversion and the sink.
     pub fn set_output_fps(&self, output_fps: f64) -> Result<()> {
         self.rate.set_fps(output_fps)?;
 
@@ -376,14 +386,17 @@ impl Drop for Capture {
 struct HandlerFlags {
     sink: Arc<dyn FrameSink>,
     rate: Arc<RateControl>,
-    graphics: Arc<Graphics>,
+    slots: Arc<TextureSlots>,
 }
 
 struct CaptureHandler {
     sink: Arc<dyn FrameSink>,
     rate: Arc<RateControl>,
-    graphics: Arc<Graphics>,
+    slots: Arc<TextureSlots>,
     limiter: FrameLimiter,
+    captured_frames: u64,
+    dropped_frames: u64,
+    last_report: Instant,
 }
 
 impl GraphicsCaptureApiHandler for CaptureHandler {
@@ -404,10 +417,39 @@ impl GraphicsCaptureApiHandler for CaptureHandler {
         }
 
         let timestamp = duration_from_ticks(frame.timestamp()?.Duration);
-        let texture = Arc::new(Texture::copy_from_raw(
-            self.graphics.clone(),
-            frame.as_raw_texture(),
-        )?);
+        let Some(texture) = self
+            .slots
+            .prepare(frame.as_raw_texture())
+            .map_err(CaptureHandlerError::Texture)?
+        else {
+            self.dropped_frames += 1;
+            if self.dropped_frames.is_multiple_of(30) {
+                tracing::warn!(
+                    target: "capture",
+                    captured = self.captured_frames,
+                    dropped = self.dropped_frames,
+                    available = self.slots.available(),
+                    capacity = self.slots.capacity(),
+                    "capture frame dropped because no texture slot is available"
+                );
+            }
+
+            return Ok(());
+        };
+
+        self.captured_frames += 1;
+        if self.last_report.elapsed() >= Duration::from_secs(1) {
+            tracing::debug!(
+                target: "capture",
+                captured = self.captured_frames,
+                dropped = self.dropped_frames,
+                available = self.slots.available(),
+                capacity = self.slots.capacity(),
+                "capture texture-slot status"
+            );
+
+            self.last_report = Instant::now();
+        }
 
         let captured = CapturedFrame { texture, timestamp };
         let sink = self.sink.clone();
@@ -426,8 +468,11 @@ impl CaptureHandler {
         Self {
             sink: flags.sink,
             rate: flags.rate,
-            graphics: flags.graphics,
+            slots: flags.slots,
             limiter: FrameLimiter::default(),
+            captured_frames: 0,
+            dropped_frames: 0,
+            last_report: Instant::now(),
         }
     }
 }
@@ -440,13 +485,13 @@ enum CaptureHandlerError {
     #[error("failed to read capture timestamp: {0}")]
     Timestamp(#[from] windows::core::Error),
 
-    #[error("failed to copy captured texture: {0}")]
+    #[error("failed to convert captured texture: {0}")]
     Texture(#[from] hal::GraphicsError),
 }
 
 struct CaptureWorker {
     monitor: MonitorId,
-    graphics: Arc<Graphics>,
+    slots: Arc<TextureSlots>,
     flags: HandlerFlags,
     cursor: bool,
     draw_border: bool,
@@ -521,8 +566,8 @@ impl CaptureWorker {
 
         let item = GraphicsCaptureItemType::Monitor((item, self.monitor.monitor));
         let mut capture = GraphicsCaptureApi::new(
-            self.graphics.device().clone(),
-            self.graphics.context().clone(),
+            self.slots.graphics().device().clone(),
+            self.slots.graphics().context().clone(),
             item,
             callback.clone(),
             if self.cursor {
@@ -625,6 +670,7 @@ fn capture_message_loop<E>() -> std::result::Result<(), GraphicsCaptureApiError<
             0 => return Ok(()),
             _ => unsafe {
                 let _ = TranslateMessage(&message);
+
                 DispatchMessageW(&message);
             },
         }
@@ -650,6 +696,7 @@ impl RateControl {
 
     fn set_fps(&self, output_fps: f64) -> Result<()> {
         let (fps_bits, interval_nanos) = Self::fps_state(output_fps)?;
+
         self.interval_nanos.store(interval_nanos, Ordering::Relaxed);
         self.fps_bits.store(fps_bits, Ordering::Relaxed);
         self.generation.fetch_add(1, Ordering::Release);
