@@ -23,8 +23,5 @@ pub mod video;
 
 pub use crate::{
     audio::{AudioConverter, AudioError, AudioFrame, ProcessResult},
-    video::{
-        Converter, Error as VideoError, ID3D11Device, ID3D11Texture2D, Result as VideoResult,
-        SoftwareConverter, SoftwareConverterError,
-    },
+    video::{HardwareConverter, HardwareConverterError, SoftwareConverter, SoftwareConverterError},
 };

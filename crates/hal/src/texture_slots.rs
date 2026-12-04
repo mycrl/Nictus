@@ -6,6 +6,8 @@ use std::{
     },
 };
 
+use convert::HardwareConverter;
+use parking_lot::Mutex;
 use windows::Win32::Graphics::{
     Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
@@ -19,11 +21,26 @@ use super::{Graphics, GraphicsError, Texture, TextureFormat};
 /// Default number of reusable NV12 textures in one capture pipeline.
 pub const DEFAULT_VIDEO_SLOT_COUNT: usize = 8;
 
+pub(crate) struct Slot {
+    pub graphics: Arc<Graphics>,
+    pub converter: Arc<Mutex<HardwareConverter>>,
+    pub texture: ID3D11Texture2D,
+    pub description: D3D11_TEXTURE2D_DESC,
+    pub occupied: AtomicBool,
+}
+
+impl Texture {
+    pub(crate) fn from_slot(slot: Arc<Slot>) -> Self {
+        Self { slot }
+    }
+}
+
 /// A fixed-size pool of reusable conversion targets.
 ///
 /// [`TextureSlots::prepare`] reserves a slot before conversion. The returned
 /// [`Texture`] owns that slot reservation until its final `Arc` is dropped.
 pub struct TextureSlots {
+    converter: Arc<Mutex<HardwareConverter>>,
     graphics: Arc<Graphics>,
     width: u32,
     height: u32,
@@ -77,6 +94,8 @@ impl TextureSlots {
             MiscFlags: 0,
         };
 
+        let converter = Arc::new(Mutex::new(HardwareConverter::new(&graphics.device)?));
+
         let mut slots = Vec::new();
         slots
             .try_reserve_exact(count)
@@ -93,13 +112,15 @@ impl TextureSlots {
             let texture = texture.ok_or(GraphicsError::TextureCreationFailed)?;
             slots.push(Arc::new(Slot {
                 graphics: graphics.clone(),
-                texture,
-                description,
+                converter: converter.clone(),
                 occupied: AtomicBool::new(false),
+                description,
+                texture,
             }));
         }
 
         Ok(Self {
+            converter,
             graphics,
             width,
             height,
@@ -151,10 +172,7 @@ impl TextureSlots {
         };
 
         let texture = Texture::from_slot(slot);
-        self.graphics
-            .converter
-            .lock()
-            .convert(source, texture.as_raw())?;
+        self.converter.lock().convert(source, texture.as_raw())?;
 
         unsafe {
             self.graphics.context().Flush();
@@ -175,18 +193,5 @@ impl TextureSlots {
         }
 
         None
-    }
-}
-
-pub(super) struct Slot {
-    pub(super) graphics: Arc<Graphics>,
-    pub(super) texture: ID3D11Texture2D,
-    pub(super) description: D3D11_TEXTURE2D_DESC,
-    pub(super) occupied: AtomicBool,
-}
-
-impl Texture {
-    pub(super) fn from_slot(slot: Arc<Slot>) -> Self {
-        Self { slot }
     }
 }

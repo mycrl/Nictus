@@ -25,8 +25,6 @@ pub use windows;
 
 use std::{ffi::c_void, mem::ManuallyDrop, sync::Arc};
 
-use convert::Converter;
-use parking_lot::Mutex;
 use thiserror::Error;
 use windows::{
     Win32::{
@@ -55,6 +53,8 @@ use windows::{
     core::Interface,
 };
 
+use crate::texture_slots::Slot;
+
 /// Failure while creating or using shared D3D11 graphics resources.
 #[derive(Debug, Error)]
 pub enum GraphicsError {
@@ -72,7 +72,7 @@ pub enum GraphicsError {
 
     /// The GPU image converter failed.
     #[error(transparent)]
-    Converter(#[from] convert::VideoError),
+    Converter(#[from] convert::HardwareConverterError),
 
     /// A source and target texture use different D3D11 devices.
     #[error("D3D11 textures belong to different devices")]
@@ -94,7 +94,6 @@ pub enum GraphicsError {
 pub struct Graphics {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    converter: Mutex<Converter>,
 }
 
 impl Graphics {
@@ -156,11 +155,7 @@ impl Graphics {
             );
         }
 
-        Ok(Self {
-            converter: Converter::new(&device)?.into(),
-            device,
-            context,
-        })
+        Ok(Self { device, context })
     }
 
     /// Returns the shared D3D11 device.
@@ -242,7 +237,7 @@ pub struct FrameBuffer {
 
 /// A lease on one texture owned by a [`TextureSlots`] pool.
 pub struct Texture {
-    slot: Arc<texture_slots::Slot>,
+    slot: Arc<Slot>,
 }
 
 impl Texture {
@@ -279,7 +274,6 @@ impl Texture {
         }
 
         self.slot
-            .graphics
             .converter
             .lock()
             .convert(&self.slot.texture, &target)?;
@@ -301,13 +295,12 @@ impl Texture {
             return Err(GraphicsError::InvalidSoftwareFrame);
         }
 
-        let graphics = &self.slot.graphics;
         let source = match self.texture_format() {
             TextureFormat::BGRA | TextureFormat::RGBA => {
                 let target = {
                     let mut texture = None;
                     unsafe {
-                        graphics.device.CreateTexture2D(
+                        self.slot.graphics.device.CreateTexture2D(
                             &D3D11_TEXTURE2D_DESC {
                                 Width: width,
                                 Height: height,
@@ -333,13 +326,13 @@ impl Texture {
                     texture.ok_or(GraphicsError::TextureCreationFailed)?
                 };
 
-                graphics
+                self.slot
                     .converter
                     .lock()
                     .convert(&self.slot.texture, &target)?;
 
                 unsafe {
-                    graphics.context.Flush();
+                    self.slot.graphics.context.Flush();
                 }
 
                 target
@@ -356,7 +349,7 @@ impl Texture {
         let staging = {
             let mut texture = None;
             unsafe {
-                graphics.device.CreateTexture2D(
+                self.slot.graphics.device.CreateTexture2D(
                     &D3D11_TEXTURE2D_DESC {
                         Width: width,
                         Height: height,
@@ -381,12 +374,13 @@ impl Texture {
         };
 
         unsafe {
-            graphics.context.CopyResource(&staging, &source);
+            self.slot.graphics.context.CopyResource(&staging, &source);
         }
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
-            graphics
+            self.slot
+                .graphics
                 .context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
         }
@@ -396,7 +390,7 @@ impl Texture {
         let height_usize = height as usize;
         if row_pitch < width_usize || mapped.pData.is_null() {
             unsafe {
-                graphics.context.Unmap(&staging, 0);
+                self.slot.graphics.context.Unmap(&staging, 0);
             }
 
             return Err(GraphicsError::InvalidSoftwareFrame);
@@ -411,7 +405,7 @@ impl Texture {
         let data = unsafe {
             let data = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), mapped_len).to_vec();
 
-            graphics.context.Unmap(&staging, 0);
+            self.slot.graphics.context.Unmap(&staging, 0);
 
             data
         };

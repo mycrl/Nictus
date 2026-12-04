@@ -10,9 +10,17 @@
 //! strides or downloads a D3D11 texture into I420 through `nictus-hal`. This
 //! crate never performs direct D3D11 COM operations.
 //!
-//! Runtime probing reports FFmpeg encoder availability without creating an
-//! encoder context. Hardware compatibility is validated when an encoder is
-//! opened on the shared `Graphics` device. The crate targets Windows.
+//! Runtime probing opens a short-lived encoder context for each candidate.
+//! Hardware compatibility is therefore validated on the shared `Graphics`
+//! device instead of relying only on FFmpeg's registered codec list. The crate
+//! targets Windows.
+//!
+//! [`VideoCodec::Nvidia`] and [`VideoCodec::Qsv`] consume NV12 D3D11 textures
+//! directly. [`VideoCodec::Fallback`] accepts I420 system-memory frames or
+//! downloads a texture through HAL. The hardware and software classes
+//! intentionally do not fall back into one another; use
+//! [`RuntimeCodecProbe`], or the SDK's `VideoCodecCatalog`, to choose an
+//! available implementation.
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -58,10 +66,10 @@
 //!
 //!     loop {
 //!         match encoder.next_packet()? {
-//!             Poll::Ready(Some(packet)) => {
+//!             Poll::Ready(packet) => {
 //!                 let _encoded_bytes = packet.bytes();
 //!             }
-//!             Poll::Ready(None) | Poll::Pending => break,
+//!             Poll::Pending => break,
 //!         }
 //!     }
 //!
@@ -76,12 +84,12 @@ use std::{
     collections::HashMap,
     ffi::CString,
     marker::PhantomData,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, Weak},
 };
 
 use ffmpeg_sys_next::{
-    AV_PKT_FLAG_KEY, AVDictionary, AVFrame, AVPacket, av_dict_free, av_dict_set, av_frame_alloc,
-    av_frame_free, av_frame_unref, av_log_set_callback, av_packet_unref,
+    AV_PKT_FLAG_KEY, AVDictionary, AVPacket, av_dict_free, av_dict_set, av_log_set_callback,
+    av_packet_unref,
 };
 
 use hal::Texture;
@@ -91,6 +99,11 @@ use serde::{Deserialize, Serialize};
 pub use encoder::{VideoEncoder, VideoEncoderError, VideoEncoderOptions};
 
 /// A video codec identity exposed by this crate.
+///
+/// `H264` is the broad-compatibility choice. `AV1` can provide better
+/// compression efficiency but requires both an available AV1 encoder and a
+/// browser decoder. Codec selection is intentionally separate from backend
+/// selection; [`VideoCodec`] combines the two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VideoCodecId {
     /// AOMedia AV1.
@@ -102,6 +115,11 @@ pub enum VideoCodecId {
 }
 
 /// Whether a frame must be encoded independently or may reference earlier frames.
+///
+/// A key frame is self-contained and is required when a new receiver joins or
+/// after a stream reset. A delta frame can reference earlier frames and is
+/// normally smaller. Hardware encoders may ignore a key-frame request when
+/// their codec context cannot satisfy it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoFrameType {
     /// Force an IDR/key frame.
@@ -113,12 +131,23 @@ pub enum VideoFrameType {
 /// Storage for one video frame.
 ///
 /// Hardware textures use BGRA, RGBA, or NV12. Software frames use contiguous
-/// YUV420P/I420.
+/// YUV420P/I420. The payload owns shared storage; submitting a frame does not
+/// transfer the caller's allocation or require the caller to keep a raw
+/// pointer alive.
+///
+/// For a hardware frame, the texture must belong to the same
+/// [`hal::Graphics`] device supplied to [`VideoEncoder::new`]. The encoder
+/// validates that relationship before handing the texture to FFmpeg.
 #[derive(Clone)]
 pub enum VideoFramePayload {
     /// A D3D11 texture that the encoder can consume directly or convert.
     D3D11Texture {
         /// Strong reference to the source texture.
+        ///
+        /// The encoder retains this reference through FFmpeg until the encoded
+        /// frame has been released. Callers can drop their own reference
+        /// immediately after [`VideoEncoder::encode`] returns; a frame rejected
+        /// with `Poll::Pending` has already been dropped by the encoder.
         texture: Arc<Texture>,
         /// Texture-array slice containing the image.
         array_index: u32,
@@ -181,6 +210,27 @@ impl VideoFrame {
     ///
     /// Hardware encoders require NV12 at the configured output size. The
     /// software fallback can also download other supported texture formats.
+    ///
+    /// `timestamp_us` is an absolute Unix timestamp; it is used to derive the
+    /// 90 kHz FFmpeg PTS. `rtp_timestamp` is carried separately for RTP
+    /// consumers and is not recalculated here.
+    ///
+    /// ```no_run
+    /// # use std::sync::Arc;
+    /// # use hal::Texture;
+    /// # use nictus_codec::{VideoFrame, VideoFrameType};
+    /// # fn frame(texture: Arc<Texture>) -> VideoFrame {
+    /// VideoFrame::d3d11(
+    ///     VideoFrameType::Delta,
+    ///     texture,
+    ///     0,
+    ///     1920,
+    ///     1080,
+    ///     1_700_000_000_000_000,
+    ///     90_000,
+    /// )
+    /// # }
+    /// ```
     pub fn d3d11(
         ty: VideoFrameType,
         texture: Arc<Texture>,
@@ -206,7 +256,24 @@ impl VideoFrame {
     /// Creates a contiguous YUV420P/I420 frame.
     ///
     /// The encoder validates plane strides and payload length when the frame
-    /// is submitted.
+    /// is submitted. `data` must contain all three planes with no hidden
+    /// references to a temporary buffer.
+    ///
+    /// ```no_run
+    /// # use std::sync::Arc;
+    /// # use nictus_codec::{VideoFrame, VideoFrameType};
+    /// let data = Arc::<[u8]>::from(vec![0; 1920 * 1080 * 3 / 2]);
+    /// let frame = VideoFrame::i420(
+    ///     VideoFrameType::Key,
+    ///     data,
+    ///     [1920, 960, 960],
+    ///     1920,
+    ///     1080,
+    ///     1_700_000_000_000_000,
+    ///     90_000,
+    /// );
+    /// # let _ = frame;
+    /// ```
     pub fn i420(
         ty: VideoFrameType,
         data: Arc<[u8]>,
@@ -261,77 +328,6 @@ pub enum VideoCodec {
 }
 
 impl VideoCodec {
-    /// Returns fixed FFmpeg options for an encoder implementation.
-    ///
-    ///
-    /// ```
-    /// use nictus_codec::{VideoCodec, VideoCodecId, VideoCodecType};
-    ///
-    /// let codec = VideoCodec::Nvidia(
-    ///     VideoCodecType::Encoder(VideoCodecId::H264),
-    /// );
-    /// let options = codec.encoder_options();
-    ///
-    /// assert!(
-    ///     options
-    ///         .iter()
-    ///         .any(|(key, value)| *key == "preset" && *value == "p4")
-    /// );
-    /// ```
-    pub fn encoder_options(&self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Self::Nvidia(VideoCodecType::Encoder(VideoCodecId::H264)) => &[
-                ("preset", "p4"),
-                ("tune", "ull"),
-                ("zerolatency", "1"),
-                ("delay", "0"),
-                ("rc", "cbr"),
-                ("rc-lookahead", "0"),
-                ("forced-idr", "1"),
-                ("strict_gop", "1"),
-                ("spatial-aq", "1"),
-                ("temporal-aq", "1"),
-                ("aq-strength", "8"),
-                ("multipass", "qres"),
-                ("profile", "high"),
-                ("coder", "cabac"),
-            ],
-            Self::Nvidia(VideoCodecType::Encoder(VideoCodecId::AV1)) => &[
-                ("preset", "p4"),
-                ("tune", "ull"),
-                ("zerolatency", "1"),
-                ("delay", "0"),
-                ("rc", "cbr"),
-                ("rc-lookahead", "0"),
-                ("forced-idr", "1"),
-                ("strict_gop", "1"),
-                ("spatial-aq", "1"),
-                ("temporal-aq", "1"),
-                ("aq-strength", "8"),
-                ("multipass", "qres"),
-            ],
-            Self::Qsv(VideoCodecType::Encoder(VideoCodecId::H264)) => &[
-                ("preset", "veryfast"),
-                ("async_depth", "1"),
-                ("forced_idr", "1"),
-                ("look_ahead", "0"),
-                ("profile", "high"),
-            ],
-            Self::Qsv(VideoCodecType::Encoder(VideoCodecId::AV1)) => &[
-                ("preset", "veryfast"),
-                ("async_depth", "1"),
-                ("forced_idr", "1"),
-            ],
-            Self::Fallback(VideoCodecType::Encoder(VideoCodecId::H264)) => &[
-                ("profile", "high"),
-                ("coder", "cabac"),
-                ("preset", "ultrafast"),
-                ("tune", "zerolatency"),
-            ],
-            Self::Fallback(VideoCodecType::Encoder(VideoCodecId::AV1)) => &[("speed", "10")],
-        }
-    }
-
     /// Returns the codec direction and identifier.
     ///
     /// ```
@@ -416,7 +412,12 @@ pub struct RuntimeCodecProbe {
     graphics: Arc<hal::Graphics>,
 }
 
-type ProbeCache = Mutex<HashMap<(VideoCodecType, usize), Vec<VideoCodec>>>;
+struct ProbeCacheEntry {
+    graphics: Weak<hal::Graphics>,
+    codecs: Vec<VideoCodec>,
+}
+
+type ProbeCache = Mutex<HashMap<(VideoCodecType, usize), ProbeCacheEntry>>;
 
 static PROBE_CACHE: OnceLock<ProbeCache> = OnceLock::new();
 
@@ -427,15 +428,34 @@ impl RuntimeCodecProbe {
     }
 
     /// Returns the usable encoder implementations for one codec direction.
+    ///
+    /// Probes open full encoder contexts with a small 1280x720 configuration,
+    /// so the first call can be relatively expensive. Results are cached per
+    /// codec direction and shared graphics-device identity; later calls return
+    /// the cached list without reopening hardware contexts. The cache keeps
+    /// only a weak device reference and verifies it before reuse, so an old
+    /// result cannot be returned after an `Arc` address is recycled.
     pub fn probe(&self, ty: VideoCodecType) -> Vec<VideoCodec> {
         let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let key = (ty, Arc::as_ptr(&self.graphics) as usize);
-        if let Some(codecs) = cache.lock().get(&key) {
-            return codecs.clone();
+        if let Some(entry) = cache.lock().get(&key)
+            && entry
+                .graphics
+                .upgrade()
+                .is_some_and(|graphics| Arc::ptr_eq(&graphics, &self.graphics))
+        {
+            return entry.codecs.clone();
         }
 
         let codecs = self.probe_uncached(ty);
-        cache.lock().insert(key, codecs.clone());
+        cache.lock().insert(
+            key,
+            ProbeCacheEntry {
+                graphics: Arc::downgrade(&self.graphics),
+                codecs: codecs.clone(),
+            },
+        );
+
         codecs
     }
 
@@ -494,53 +514,13 @@ impl Drop for AVOptions {
     }
 }
 
-struct TypedAVFrame(*mut AVFrame);
-
-impl TypedAVFrame {
-    fn new_ok_else<E, T: FnOnce() -> E>(func: T) -> Result<Self, E> {
-        let ptr = unsafe { av_frame_alloc() };
-        if ptr.is_null() {
-            Err(func())
-        } else {
-            Ok(Self(ptr))
-        }
-    }
-
-    fn as_mut(&mut self) -> &mut AVFrame {
-        unsafe { &mut *self.0 }
-    }
-
-    fn as_ref(&self) -> &AVFrame {
-        unsafe { &*self.0 }
-    }
-
-    fn as_ptr(&self) -> *mut AVFrame {
-        self.0
-    }
-
-    fn clear(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                av_frame_unref(self.0);
-            }
-        }
-    }
-}
-
-impl Drop for TypedAVFrame {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                av_frame_free(&mut self.0);
-            }
-        }
-    }
-}
-
 /// A borrowed encoded packet.
 ///
 /// The packet remains valid only while this value and the originating
-/// [`VideoEncoder`] coexist. Dropping it releases the FFmpeg packet payload.
+/// [`VideoEncoder`] coexist. Dropping it releases the FFmpeg packet payload and
+/// makes the reusable packet available to the next
+/// [`VideoEncoder::next_packet`] call. Copy any bytes that must outlive this
+/// value.
 pub struct PacketRef<'a> {
     ptr: *mut AVPacket,
     _encoder: PhantomData<&'a mut VideoEncoder>,
@@ -558,11 +538,14 @@ impl<'a> PacketRef<'a> {
 
     /// Returns the encoded bytes.
     ///
+    /// The returned slice borrows the encoder's reusable FFmpeg packet. It
+    /// must not be retained after this `PacketRef` is dropped.
+    ///
     /// ```
     /// # use nictus_codec::{PacketRef, VideoEncoder};
     /// # use std::task::Poll;
     /// # fn example(encoder: &mut VideoEncoder) -> Result<(), Box<dyn std::error::Error>> {
-    /// if let Poll::Ready(Some(packet)) = encoder.next_packet()? {
+    /// if let Poll::Ready(packet) = encoder.next_packet()? {
     ///     let bytes = packet.bytes();
     ///     assert!(bytes.len() <= 8 * 1024 * 1024);
     /// }
@@ -571,7 +554,7 @@ impl<'a> PacketRef<'a> {
     /// ```
     pub fn bytes(&self) -> &[u8] {
         let packet = unsafe { &*self.ptr };
-        if packet.size == 0 {
+        if packet.size <= 0 || packet.data.is_null() {
             return &[];
         }
 
@@ -584,7 +567,7 @@ impl<'a> PacketRef<'a> {
     /// # use nictus_codec::VideoEncoder;
     /// # use std::task::Poll;
     /// # fn example(encoder: &mut VideoEncoder) -> Result<(), Box<dyn std::error::Error>> {
-    /// if let Poll::Ready(Some(packet)) = encoder.next_packet()? {
+    /// if let Poll::Ready(packet) = encoder.next_packet()? {
     ///     let _is_keyframe = packet.is_keyframe();
     /// }
     /// # Ok(())
@@ -601,7 +584,7 @@ impl<'a> PacketRef<'a> {
     /// # use nictus_codec::VideoEncoder;
     /// # use std::task::Poll;
     /// # fn example(encoder: &mut VideoEncoder) -> Result<(), Box<dyn std::error::Error>> {
-    /// if let Poll::Ready(Some(packet)) = encoder.next_packet()? {
+    /// if let Poll::Ready(packet) = encoder.next_packet()? {
     ///     let _pts = packet.pts();
     /// }
     /// # Ok(())
@@ -624,20 +607,6 @@ mod logger {
     use std::ffi::{CStr, c_char, c_int, c_void};
 
     use ffmpeg_sys_next::va_list;
-
-    #[repr(C)]
-    #[derive(Debug)]
-    #[allow(dead_code)]
-    enum LoggerLevel {
-        Panic = 0,
-        Fatal = 8,
-        Error = 16,
-        Warn = 24,
-        Info = 32,
-        Verbose = 40,
-        Debug = 48,
-        Trace = 56,
-    }
 
     unsafe extern "C" {
         // Write formatted data from variable argument list to sized buffer
@@ -669,24 +638,28 @@ mod logger {
         message: *const c_char,
         args: va_list,
     ) {
+        if message.is_null() {
+            return;
+        }
+
         let mut chars: [c_char; 1024] = [0; 1024];
         unsafe { vsnprintf(chars.as_mut_ptr(), chars.len(), message, args) };
 
         if let Ok(message) = unsafe { CStr::from_ptr(chars.as_ptr()) }.to_str() {
             let message = message.trim();
 
-            match unsafe { std::mem::transmute::<c_int, LoggerLevel>(level) } {
-                LoggerLevel::Verbose | LoggerLevel::Debug | LoggerLevel::Trace => {
-                    tracing::debug!(target: "codec", "{message}");
+            match level {
+                0 | 8 | 16 => {
+                    tracing::error!(target: "codec", "{message}");
                 }
-                LoggerLevel::Info => {
-                    tracing::info!(target: "codec", "{message}");
-                }
-                LoggerLevel::Warn => {
+                24 => {
                     tracing::warn!(target: "codec", "{message}");
                 }
-                LoggerLevel::Error | LoggerLevel::Fatal | LoggerLevel::Panic => {
-                    tracing::error!(target: "codec", "{message}");
+                32 => {
+                    tracing::info!(target: "codec", "{message}");
+                }
+                _ => {
+                    tracing::debug!(target: "codec", "{message}");
                 }
             }
         }

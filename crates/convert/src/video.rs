@@ -8,8 +8,7 @@
 
 use std::{
     ffi::{CStr, c_int},
-    ptr::NonNull,
-    ptr::null_mut,
+    ptr::{NonNull, null_mut},
 };
 
 use ffmpeg_sys_next::{
@@ -17,14 +16,18 @@ use ffmpeg_sys_next::{
     AVPixelFormat::{AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P},
     SwsContext, av_frame_get_buffer, sws_freeContext, sws_getContext, sws_scale,
 };
-pub use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
-use windows::core::Interface;
+
+// pub use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::{
+    Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
+    core::Interface,
+};
 
 const SWS_BILINEAR: i32 = 2;
 
 /// Errors returned by the libplacebo D3D11 wrapper.
 #[derive(Debug, thiserror::Error)]
-pub enum Error {
+pub enum HardwareConverterError {
     /// Converter or renderer creation failed.
     #[error("libplacebo converter creation failed: {0}")]
     Create(&'static str),
@@ -33,9 +36,6 @@ pub enum Error {
     #[error("libplacebo conversion failed: {0}")]
     Convert(&'static str),
 }
-
-/// Result type used by this crate.
-pub type Result<T> = std::result::Result<T, Error>;
 
 /// Reusable D3D11 scaling and format converter.
 ///
@@ -70,44 +70,52 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// # Ok(())
 /// # }
 /// ```
-pub struct Converter {
+pub struct HardwareConverter {
     raw: NonNull<crate::sys::plx_converter>,
 }
 
 // The converter can move to another thread as long as it is not used
 // concurrently. It remains intentionally not `Sync`.
-unsafe impl Send for Converter {}
+unsafe impl Send for HardwareConverter {}
 
-impl Converter {
+impl HardwareConverter {
     /// Creates a reusable converter around an existing D3D11 device.
     ///
     /// libplacebo takes its own reference to the device.
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    pub fn new(device: &ID3D11Device) -> Result<Self, HardwareConverterError> {
         let mut raw = std::ptr::null_mut();
         let status = unsafe {
             crate::sys::plx_converter_create(device.as_raw(), std::ptr::from_mut(&mut raw))
         };
 
         if status != 0 {
-            return Err(Error::Create(Self::status_message(status)));
+            return Err(HardwareConverterError::Create(Self::status_message(status)));
         }
 
         NonNull::new(raw)
             .map(|raw| Self { raw })
-            .ok_or(Error::Create("converter returned a null handle"))
+            .ok_or(HardwareConverterError::Create(
+                "converter returned a null handle",
+            ))
     }
 
     /// Scales and converts `source` into `target`.
     ///
     /// Target dimensions and format are taken from `target`'s D3D11 descriptor,
     /// so a single call performs both scaling and format conversion.
-    pub fn convert(&mut self, source: &ID3D11Texture2D, target: &ID3D11Texture2D) -> Result<()> {
+    pub fn convert(
+        &mut self,
+        source: &ID3D11Texture2D,
+        target: &ID3D11Texture2D,
+    ) -> Result<(), HardwareConverterError> {
         let status =
             unsafe { crate::sys::plx_convert(self.raw.as_ptr(), source.as_raw(), target.as_raw()) };
         if status == 0 {
             Ok(())
         } else {
-            Err(Error::Convert(Self::status_message(status)))
+            Err(HardwareConverterError::Convert(Self::status_message(
+                status,
+            )))
         }
     }
 
@@ -123,7 +131,7 @@ impl Converter {
     }
 }
 
-impl Drop for Converter {
+impl Drop for HardwareConverter {
     fn drop(&mut self) {
         unsafe {
             crate::sys::plx_converter_destroy(self.raw.as_ptr());
@@ -189,7 +197,7 @@ impl SoftwareConverter {
     /// let converter = SoftwareConverter::new(1920, 1080)?;
     /// # Ok::<(), nictus_convert::SoftwareConverterError>(())
     /// ```
-    pub fn new(width: u32, height: u32) -> std::result::Result<Self, SoftwareConverterError> {
+    pub fn new(width: u32, height: u32) -> Result<Self, SoftwareConverterError> {
         if width == 0
             || height == 0
             || width > i32::MAX as u32
@@ -255,7 +263,7 @@ impl SoftwareConverter {
         frame: &mut AVFrame,
         data: &[u8],
         row_pitch: u32,
-    ) -> std::result::Result<(), SoftwareConverterError> {
+    ) -> Result<(), SoftwareConverterError> {
         let row_pitch = i32::try_from(row_pitch).map_err(|_| SoftwareConverterError::Convert)?;
         let luma_size = (row_pitch as usize)
             .checked_mul(self.height as usize)
@@ -294,7 +302,7 @@ impl SoftwareConverter {
         &mut self,
         frame: &mut AVFrame,
         source: &AVFrame,
-    ) -> std::result::Result<(), SoftwareConverterError> {
+    ) -> Result<(), SoftwareConverterError> {
         if source.format != AV_PIX_FMT_NV12 as i32
             || source.width != self.width
             || source.height != self.height
@@ -316,6 +324,7 @@ impl SoftwareConverter {
             std::ptr::null(),
             std::ptr::null(),
         ];
+
         self.convert_planes(frame, &source_data, &source.linesize)
     }
 
@@ -324,7 +333,7 @@ impl SoftwareConverter {
         frame: &mut AVFrame,
         source_data: &[*const u8; 8],
         source_strides: &[i32; 8],
-    ) -> std::result::Result<(), SoftwareConverterError> {
+    ) -> Result<(), SoftwareConverterError> {
         frame.format = AV_PIX_FMT_YUV420P as i32;
         frame.width = self.width;
         frame.height = self.height;

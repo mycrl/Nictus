@@ -291,7 +291,7 @@ impl IVideoEncoder for NictusVideoEncoder {
             )));
         }
 
-        let encoder = self.encoder.as_mut().ok_or_else(|| {
+        self.encoder.as_ref().ok_or_else(|| {
             anyhow!(ICodecError::InvalidArgument(
                 "encoder must be initialized before encoding"
             ))
@@ -318,8 +318,13 @@ impl IVideoEncoder for NictusVideoEncoder {
 
         let pts = (u128::from(frame.timestamp_us) * 90 / 1000).min(i64::MAX as u128) as i64;
 
-        // force encoder busy
-        let _ = encoder.encode(frame).map_err(encoder_error)?;
+        let encoder = self.encoder.as_mut().expect("encoder was checked above");
+        match encoder.encode(frame).map_err(encoder_error)? {
+            Poll::Ready(()) => {}
+            Poll::Pending => {
+                tracing::warn!("video encoder input queue is full");
+            }
+        }
 
         self.force_initial_keyframe = false;
         self.pending_metadata.insert(pts, metadata);

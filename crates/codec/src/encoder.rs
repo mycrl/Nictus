@@ -1,39 +1,29 @@
-//! FFmpeg-backed video encoder.
+//! Backend-agnostic FFmpeg video encoder facade and shared ownership types.
+
+#[allow(non_snake_case)]
+mod Fallback;
+
+#[allow(non_snake_case)]
+mod NVIDIAEncoder;
+
+#[allow(non_snake_case)]
+mod QuickSyncVideo;
 
 use std::{
     ffi::{CString, c_void},
-    ptr::null_mut,
     sync::Arc,
     task::Poll,
 };
 
-use convert::{SoftwareConverter, SoftwareConverterError};
-use ffmpeg_sys_next::{
-    AV_CODEC_FLAG_LOW_DELAY, AV_FRAME_FLAG_KEY, AV_HWFRAME_MAP_READ, AV_PROFILE_H264_HIGH,
-    AVBufferRef, AVCodecContext,
-    AVCodecID::AV_CODEC_ID_H264,
-    AVD3D11VADeviceContext, AVERROR, AVERROR_EOF, AVHWDeviceContext,
-    AVHWDeviceType::{AV_HWDEVICE_TYPE_D3D11VA, AV_HWDEVICE_TYPE_QSV},
-    AVHWFramesContext, AVPacket,
-    AVPictureType::{AV_PICTURE_TYPE_I, AV_PICTURE_TYPE_NONE},
-    AVPixelFormat::{AV_PIX_FMT_D3D11, AV_PIX_FMT_NV12, AV_PIX_FMT_QSV, AV_PIX_FMT_YUV420P},
-    EAGAIN, av_buffer_create, av_buffer_ref, av_buffer_unref, av_frame_get_buffer,
-    av_hwdevice_ctx_alloc, av_hwdevice_ctx_create_derived, av_hwdevice_ctx_init,
-    av_hwframe_ctx_alloc, av_hwframe_ctx_create_derived, av_hwframe_ctx_init,
-    av_hwframe_get_buffer, av_hwframe_map, av_image_copy, av_make_q, av_packet_alloc,
-    av_packet_free, avcodec_alloc_context3, avcodec_find_encoder_by_name, avcodec_free_context,
-    avcodec_open2, avcodec_receive_packet, avcodec_send_frame,
-};
-
-use hal::{
-    Graphics, Texture, TextureFormat,
-    windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE},
-};
-
+use ffmpeg_sys_next::avcodec_find_encoder_by_name;
+use hal::{Graphics, Texture};
 use thiserror::Error;
 
-use crate::{
-    AVOptions, PacketRef, TypedAVFrame, VideoCodec, VideoFrame, VideoFramePayload, VideoFrameType,
+use crate::{PacketRef, VideoCodec, VideoCodecId, VideoCodecType, VideoFrame};
+
+use self::{
+    Fallback::Encoder as FallbackEncoder, NVIDIAEncoder::Encoder as NvidiaEncoder,
+    QuickSyncVideo::Encoder as QsvEncoder,
 };
 
 /// Failure while configuring or using a [`VideoEncoder`].
@@ -80,7 +70,9 @@ pub enum VideoEncoderError {
     #[error("frame rate must be greater than zero")]
     InvalidFrameRate,
     /// The bitrate range is empty or inconsistent.
-    #[error("bitrates must be non-zero and max_bitrate must be at least min_bitrate")]
+    #[error(
+        "bitrates must be non-zero, max_bitrate must be at least min_bitrate, and bitrate must not exceed max_bitrate"
+    )]
     InvalidBitrate,
     /// The frame has no usable payload.
     #[error("video frame has no usable payload")]
@@ -134,22 +126,42 @@ pub enum VideoEncoderError {
 
 /// Configuration for one encoder stream.
 ///
-/// Bitrates are expressed in bits per second.
+/// Bitrates are expressed in bits per second. Dimensions must be even because
+/// all supported pixel formats use 4:2:0 chroma subsampling. The rate-control
+/// range is used as a ceiling and floor by the backend; changing it through
+/// [`VideoEncoder::set_rates`] does not resize the stream.
+///
+/// ```no_run
+/// use nictus_codec::{
+///     VideoCodec, VideoCodecId, VideoCodecType, VideoEncoderOptions,
+/// };
+///
+/// let options = VideoEncoderOptions {
+///     codec: VideoCodec::Nvidia(VideoCodecType::Encoder(VideoCodecId::H264)),
+///     width: 1280,
+///     height: 720,
+///     fps: 30,
+///     bitrate: 2_000_000,
+///     max_bitrate: 4_000_000,
+///     min_bitrate: 500_000,
+/// };
+/// # let _ = options;
+/// ```
 #[derive(Debug, Clone)]
 pub struct VideoEncoderOptions {
     /// Codec implementation to instantiate.
     pub codec: VideoCodec,
-    /// Encoded width in pixels.
+    /// Encoded width in pixels. Must be a non-zero even value.
     pub width: u32,
-    /// Encoded height in pixels.
+    /// Encoded height in pixels. Must be a non-zero even value.
     pub height: u32,
-    /// Target frame rate.
+    /// Target frame rate in frames per second.
     pub fps: u8,
     /// Target bitrate in bits per second.
     pub bitrate: u32,
-    /// Maximum bitrate in bits per second.
+    /// Maximum bitrate in bits per second. Must be at least `bitrate`.
     pub max_bitrate: u32,
-    /// Minimum bitrate in bits per second.
+    /// Minimum bitrate in bits per second. Must not exceed `bitrate`.
     pub min_bitrate: u32,
 }
 
@@ -169,7 +181,12 @@ impl VideoEncoderOptions {
             return Err(VideoEncoderError::InvalidFrameRate);
         }
 
-        if self.bitrate == 0 || self.min_bitrate == 0 || self.max_bitrate < self.min_bitrate {
+        if self.bitrate == 0
+            || self.min_bitrate == 0
+            || self.min_bitrate > self.bitrate
+            || self.max_bitrate < self.min_bitrate
+            || self.max_bitrate < self.bitrate
+        {
             return Err(VideoEncoderError::InvalidBitrate);
         }
 
@@ -177,13 +194,96 @@ impl VideoEncoderOptions {
     }
 }
 
-// This descriptor is the ownership payload for an FFmpeg AVBufferRef. FFmpeg
-// treats the texture as opaque data; keeping the Arc here guarantees that the
-// D3D11 texture outlives every encoder reference to the frame.
+impl VideoCodec {
+    /// Returns the FFmpeg options used for one encoder implementation.
+    ///
+    /// The defaults favor bounded latency and predictable rate control:
+    /// lookahead is disabled, low-delay/zero-latency modes are requested, and
+    /// the backend is encouraged to emit an IDR when possible. The returned
+    /// slice is static and can be inspected without allocating.
+    ///
+    /// ```
+    /// use nictus_codec::{VideoCodec, VideoCodecId, VideoCodecType};
+    ///
+    /// let codec = VideoCodec::Nvidia(
+    ///     VideoCodecType::Encoder(VideoCodecId::H264),
+    /// );
+    /// let options = codec.encoder_options();
+    ///
+    /// assert!(
+    ///     options
+    ///         .iter()
+    ///         .any(|(key, value)| *key == "preset" && *value == "p4")
+    /// );
+    /// ```
+    pub fn encoder_options(&self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Nvidia(VideoCodecType::Encoder(VideoCodecId::H264)) => &[
+                ("preset", "p4"),
+                ("tune", "ull"),
+                ("zerolatency", "1"),
+                ("delay", "0"),
+                ("rc", "cbr"),
+                ("rc-lookahead", "0"),
+                ("forced-idr", "1"),
+                ("strict_gop", "1"),
+                ("spatial-aq", "1"),
+                ("temporal-aq", "1"),
+                ("aq-strength", "8"),
+                ("multipass", "qres"),
+                ("profile", "high"),
+                ("coder", "cabac"),
+            ],
+            Self::Nvidia(VideoCodecType::Encoder(VideoCodecId::AV1)) => &[
+                ("preset", "p4"),
+                ("tune", "ull"),
+                ("zerolatency", "1"),
+                ("delay", "0"),
+                ("rc", "cbr"),
+                ("rc-lookahead", "0"),
+                ("forced-idr", "1"),
+                ("strict_gop", "1"),
+                ("spatial-aq", "1"),
+                ("temporal-aq", "1"),
+                ("aq-strength", "8"),
+                ("multipass", "qres"),
+            ],
+            Self::Qsv(VideoCodecType::Encoder(VideoCodecId::H264)) => &[
+                ("preset", "veryfast"),
+                ("async_depth", "1"),
+                ("forced_idr", "1"),
+                ("look_ahead", "0"),
+                ("profile", "high"),
+            ],
+            Self::Qsv(VideoCodecType::Encoder(VideoCodecId::AV1)) => &[
+                ("preset", "veryfast"),
+                ("async_depth", "1"),
+                ("forced_idr", "1"),
+            ],
+            Self::Fallback(VideoCodecType::Encoder(VideoCodecId::H264)) => &[
+                ("profile", "high"),
+                ("coder", "cabac"),
+                ("preset", "ultrafast"),
+                ("tune", "zerolatency"),
+            ],
+            Self::Fallback(VideoCodecType::Encoder(VideoCodecId::AV1)) => &[("speed", "10")],
+        }
+    }
+}
+
+// This descriptor is the ownership payload for an FFmpeg AVBufferRef. Its
+// leading fields deliberately match AVD3D11FrameDescriptor:
+//
+//   ID3D11Texture2D *texture;
+//   intptr_t index;
+//
+// FFmpeg reads those two fields directly when it consumes AV_PIX_FMT_D3D11.
+// The Arc is an opaque Rust-owned tail that must remain alive until FFmpeg
+// invokes `texture_owner_free`; it is never exposed to FFmpeg as a Rust value.
 #[repr(C)]
 struct D3D11FrameDescriptor {
     texture: *mut c_void,
-    index: usize,
+    index: isize,
     owner: Arc<Texture>,
 }
 
@@ -196,230 +296,133 @@ unsafe extern "C" fn texture_owner_free(_opaque: *mut c_void, data: *mut u8) {
     }
 }
 
-/// Stateful FFmpeg video encoder.
-///
-/// One instance owns one codec context and encodes one stream. Hardware
-/// encoders accept D3D11 textures. Software encoders accept I420 directly or
-/// convert D3D11 textures through the HAL buffer path.
-pub struct VideoEncoder {
-    // FFmpeg codec state and the hardware resources attached to it. Every
-    // pointer is nullable only while `new` is still building the instance or
-    // after a failed initialization starts unwinding.
-    context: *mut AVCodecContext,
-    hardware_device: *mut AVBufferRef,
-    hardware_frames: *mut AVBufferRef,
-    derived_device: *mut AVBufferRef,
-    derived_frames: *mut AVBufferRef,
-    graphics: Arc<Graphics>,
-    packet: *mut AVPacket,
-    options: VideoEncoderOptions,
-    software_converter: Option<SoftwareConverter>,
-    frame: TypedAVFrame,
-    derived_frame: Option<TypedAVFrame>,
+enum MultipleEncoder {
+    Fallback(FallbackEncoder),
+    Nvidia(NvidiaEncoder),
+    Qsv(QsvEncoder),
 }
 
-unsafe impl Send for VideoEncoder {}
-
-impl VideoEncoder {
-    /// Creates an encoder and initializes the contexts required by its backend.
-    ///
-    /// The shared `graphics` instance is required for every implementation. It
-    /// is retained by the encoder even when a software codec does not attach it
-    /// to the FFmpeg context.
-    pub fn new(
-        options: VideoEncoderOptions,
+impl MultipleEncoder {
+    fn new(
+        options: &VideoEncoderOptions,
         graphics: Arc<Graphics>,
     ) -> Result<Self, VideoEncoderError> {
         options.validate()?;
+
         let name = CString::new(options.codec.codec_name()).expect("codec names contain no nul");
         let codec = unsafe { avcodec_find_encoder_by_name(name.as_ptr()) };
         if codec.is_null() {
             return Err(VideoEncoderError::CodecNotFound);
         }
 
-        // Construct the complete owner before allocating any native resource.
-        // Every `?` below therefore unwinds through Drop and releases whatever
-        // has been initialized so far, instead of duplicating cleanup branches.
-        let mut this = Self {
+        Ok(match options.codec {
+            VideoCodec::Fallback(_) => Self::Fallback(FallbackEncoder::new(codec, options)?),
+            VideoCodec::Nvidia(_) => Self::Nvidia(NvidiaEncoder::new(codec, graphics, options)?),
+            VideoCodec::Qsv(_) => Self::Qsv(QsvEncoder::new(codec, graphics, options)?),
+        })
+    }
+}
+
+/// One stateful encoder for a single video stream.
+///
+/// The concrete backend is selected from [`VideoEncoderOptions::codec`]. A
+/// value owns all native FFmpeg resources and releases them on drop. It is
+/// `Send` so a session can move it to its encoder thread, but it is not
+/// `Sync`; calls that submit frames, poll packets, or change rates require
+/// exclusive access.
+pub struct VideoEncoder {
+    options: VideoEncoderOptions,
+    encoder: MultipleEncoder,
+}
+
+impl VideoEncoder {
+    /// Creates one stateful encoder backend for a single video stream.
+    ///
+    /// The encoder owns its FFmpeg codec context and packet buffer. The
+    /// supplied [`Graphics`] is retained by hardware implementations so
+    /// D3D11 resources remain valid for the lifetime of the encoder. A
+    /// software fallback still accepts the graphics value because the public
+    /// frame type is shared by all implementations.
+    ///
+    /// The dimensions must be non-zero even numbers, the frame rate must be
+    /// non-zero, and the bitrate range must satisfy:
+    ///
+    /// ```text
+    /// min_bitrate <= bitrate <= max_bitrate
+    /// ```
+    ///
+    /// Use [`RuntimeCodecProbe`](crate::RuntimeCodecProbe) when the caller does
+    /// not know whether a hardware backend is available. Constructing an
+    /// unsupported implementation returns an error rather than silently
+    /// selecting another codec family.
+    ///
+    /// ```no_run
+    /// use std::sync::Arc;
+    ///
+    /// use hal::Graphics;
+    /// use nictus_codec::{
+    ///     VideoCodec, VideoCodecId, VideoCodecType, VideoEncoder, VideoEncoderOptions,
+    /// };
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let graphics = Arc::new(Graphics::new()?);
+    /// let encoder = VideoEncoder::new(
+    ///     VideoEncoderOptions {
+    ///         codec: VideoCodec::Nvidia(VideoCodecType::Encoder(VideoCodecId::H264)),
+    ///         width: 1920,
+    ///         height: 1080,
+    ///         fps: 60,
+    ///         bitrate: 6_000_000,
+    ///         max_bitrate: 12_000_000,
+    ///         min_bitrate: 1_000_000,
+    ///     },
+    ///     graphics,
+    /// )?;
+    /// # let _ = encoder;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn new(
+        options: VideoEncoderOptions,
+        graphics: Arc<Graphics>,
+    ) -> Result<Self, VideoEncoderError> {
+        Ok(Self {
+            encoder: MultipleEncoder::new(&options, graphics)?,
             options,
-            graphics,
-            context: null_mut(),
-            hardware_device: null_mut(),
-            hardware_frames: null_mut(),
-            derived_device: null_mut(),
-            derived_frames: null_mut(),
-            packet: null_mut(),
-            software_converter: None,
-            derived_frame: None,
-            frame: TypedAVFrame::new_ok_else(|| VideoEncoderError::CreateFrame)?,
-        };
-
-        if !matches!(this.options.codec, VideoCodec::Fallback(_)) {
-            // Hardware encoders borrow the process-wide Graphics instance.
-            // The FFmpeg device context keeps its own COM reference through
-            // retain_device_handle.
-            this.hardware_device = unsafe { av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA) };
-            if this.hardware_device.is_null() {
-                return Err(VideoEncoderError::CreateHardwareDevice);
-            }
-
-            {
-                let raw_device = this.graphics.retain_device_handle();
-                let device = unsafe {
-                    &mut *((&mut *((&mut *this.hardware_device).data as *mut AVHWDeviceContext))
-                        .hwctx as *mut AVD3D11VADeviceContext)
-                };
-
-                device.device = raw_device as *mut _;
-                device.device_context = this.graphics.retain_context_handle() as *mut _;
-                device.BindFlags =
-                    (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
-            }
-
-            if unsafe { av_hwdevice_ctx_init(this.hardware_device) } < 0 {
-                return Err(VideoEncoderError::InitHardwareDevice);
-            }
-
-            this.hardware_frames = unsafe { av_hwframe_ctx_alloc(this.hardware_device) };
-            if this.hardware_frames.is_null() {
-                return Err(VideoEncoderError::CreateHardwareFrames);
-            }
-
-            {
-                let frames =
-                    unsafe { &mut *((&mut *this.hardware_frames).data as *mut AVHWFramesContext) };
-
-                frames.format = AV_PIX_FMT_D3D11;
-                frames.sw_format = AV_PIX_FMT_NV12;
-                frames.width = this.options.width as i32;
-                frames.height = this.options.height as i32;
-                frames.initial_pool_size = 0;
-            }
-
-            if unsafe { av_hwframe_ctx_init(this.hardware_frames) } < 0 {
-                return Err(VideoEncoderError::InitHardwareFrames);
-            }
-
-            if matches!(this.options.codec, VideoCodec::Qsv(_)) {
-                this.derived_frame = Some(TypedAVFrame::new_ok_else(|| {
-                    VideoEncoderError::CreateFrame
-                })?);
-
-                // QSV requires a device derived from the same D3D11 device and
-                // a QSV frame context derived from the D3D11 NV12 frame pool.
-                if unsafe {
-                    av_hwdevice_ctx_create_derived(
-                        &mut this.derived_device,
-                        AV_HWDEVICE_TYPE_QSV,
-                        this.hardware_device,
-                        0,
-                    )
-                } < 0
-                {
-                    return Err(VideoEncoderError::CreateQsvDevice);
-                }
-
-                if unsafe {
-                    av_hwframe_ctx_create_derived(
-                        &mut this.derived_frames,
-                        AV_PIX_FMT_QSV,
-                        this.derived_device,
-                        this.hardware_frames,
-                        AV_HWFRAME_MAP_READ as i32,
-                    )
-                } < 0
-                {
-                    return Err(VideoEncoderError::CreateQsvFrames);
-                }
-            }
-        } else {
-            // The converter is only needed when a fallback encoder receives a
-            // D3D11 texture and has to produce software I420 into an AVFrame.
-            this.software_converter = Some(
-                SoftwareConverter::new(this.options.width, this.options.height).map_err(
-                    |error| match error {
-                        SoftwareConverterError::Frame => VideoEncoderError::CreateFrame,
-                        SoftwareConverterError::Create | SoftwareConverterError::Convert => {
-                            VideoEncoderError::CreateSoftwareConverter
-                        }
-                    },
-                )?,
-            );
-        }
-
-        this.context = unsafe { avcodec_alloc_context3(codec) };
-        if this.context.is_null() {
-            return Err(VideoEncoderError::CreateContext);
-        }
-
-        {
-            // Hardware encoders receive a D3D11 or derived QSV frame context.
-            // hw_frames_ctx is mandatory for hardware pixel formats and carries
-            // the matching device reference; hw_device_ctx is unnecessary here.
-            let context = unsafe { &mut *this.context };
-
-            context.max_b_frames = 0;
-            context.flags |= AV_CODEC_FLAG_LOW_DELAY as i32;
-            context.width = this.options.width as i32;
-            context.height = this.options.height as i32;
-            context.time_base = unsafe { av_make_q(1, 90_000) };
-            context.framerate = unsafe { av_make_q(this.options.fps as i32, 1) };
-            context.bit_rate = i64::from(this.options.bitrate);
-            context.rc_max_rate = i64::from(this.options.max_bitrate);
-            context.rc_min_rate = i64::from(this.options.min_bitrate);
-            context.gop_size = i32::from(this.options.fps) * 2;
-            context.rc_buffer_size = (this.options.bitrate / 8).min(i32::MAX as u32) as i32;
-
-            if !this.hardware_device.is_null() {
-                context.thread_count = 1;
-                context.pix_fmt = match this.options.codec {
-                    VideoCodec::Qsv(_) => AV_PIX_FMT_QSV,
-                    _ => AV_PIX_FMT_D3D11,
-                };
-
-                // Retain one independent reference for avcodec_open2 to consume.
-                // The original context remains owned by the matching hardware
-                // field and is still available for wrapping subsequent inputs.
-                context.hw_frames_ctx = unsafe {
-                    av_buffer_ref(match this.options.codec {
-                        VideoCodec::Qsv(_) => this.derived_frames,
-                        _ => this.hardware_frames,
-                    })
-                };
-
-                if context.hw_frames_ctx.is_null() {
-                    return Err(VideoEncoderError::ReferenceHardwareFrames);
-                }
-            } else {
-                context.pix_fmt = AV_PIX_FMT_YUV420P;
-                context.thread_count = 0;
-            }
-
-            if unsafe { &*codec }.id == AV_CODEC_ID_H264 {
-                context.profile = AV_PROFILE_H264_HIGH;
-            }
-        }
-
-        let mut codec_options = AVOptions::new();
-        for (key, value) in this.options.codec.encoder_options() {
-            codec_options.insert(key, value);
-        }
-
-        if unsafe { avcodec_open2(this.context, codec, codec_options.as_mut_raw()) } < 0 {
-            return Err(VideoEncoderError::OpenCodec);
-        }
-
-        // The packet is reused for every encoded output. It is independent of
-        // the hardware frame contexts and is freed last during teardown.
-        this.packet = unsafe { av_packet_alloc() };
-        if this.packet.is_null() {
-            return Err(VideoEncoderError::CreatePacket);
-        }
-
-        Ok(this)
+        })
     }
 
-    /// Submits one video frame to the encoder.
+    /// Submits one frame and returns whether FFmpeg accepted it.
+    ///
+    /// A `Poll::Ready(())` means the frame was accepted. `Poll::Pending` means
+    /// FFmpeg is temporarily unable to accept another input frame, usually
+    /// because encoded output was not drained soon enough. The input is
+    /// consumed either way. Callers are expected to drain
+    /// [`next_packet`](Self::next_packet) promptly; the SDK adapter reports
+    /// `Pending` as a resource-exhaustion error instead of silently treating
+    /// the rejected frame as encoded.
+    ///
+    /// The frame dimensions must match the encoder configuration. Hardware
+    /// backends accept NV12 [`crate::VideoFramePayload::D3D11Texture`] frames
+    /// and retain their texture owner through FFmpeg until encoding completes.
+    /// The software fallback accepts I420
+    /// [`crate::VideoFramePayload::Software`] frames and can also download a
+    /// supported D3D11 texture into I420.
+    ///
+    /// ```no_run
+    /// # use std::task::Poll;
+    /// # use nictus_codec::{VideoEncoder, VideoFrame};
+    /// # fn example(encoder: &mut VideoEncoder, frame: VideoFrame)
+    /// # -> Result<(), Box<dyn std::error::Error>> {
+    /// if let Poll::Pending = encoder.encode(frame)? {
+    ///     // Drain output before the next source frame.
+    ///     while let Poll::Ready(packet) = encoder.next_packet()? {
+    ///         let _encoded = packet.bytes();
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn encode(&mut self, input: VideoFrame) -> Result<Poll<()>, VideoEncoderError> {
         if input.width == 0 || input.height == 0 {
             return Err(VideoEncoderError::TextureSizeMismatch);
@@ -429,278 +432,56 @@ impl VideoEncoder {
             return Err(VideoEncoderError::TextureSizeMismatch);
         }
 
-        {
-            self.frame.clear();
-
-            if let Some(derived_frame) = &mut self.derived_frame {
-                derived_frame.clear();
-            }
+        match &mut self.encoder {
+            MultipleEncoder::Fallback(codec) => codec.encode(input),
+            MultipleEncoder::Nvidia(codec) => codec.encode(input),
+            MultipleEncoder::Qsv(codec) => codec.encode(input),
         }
-
-        {
-            let frame = self.frame.as_mut();
-
-            frame.width = input.width as i32;
-            frame.height = input.height as i32;
-            frame.pts = (u128::from(input.timestamp_us) * 90 / 1000).min(i64::MAX as u128) as i64;
-            frame.pict_type = if input.ty == VideoFrameType::Key {
-                AV_PICTURE_TYPE_I
-            } else {
-                AV_PICTURE_TYPE_NONE
-            };
-
-            frame.flags = if input.ty == VideoFrameType::Key {
-                AV_FRAME_FLAG_KEY
-            } else {
-                0
-            };
-        }
-
-        let encode_frame = match self.options.codec {
-            VideoCodec::Fallback(_) => {
-                match &input.payload {
-                    VideoFramePayload::Software { data, strides } => {
-                        let chroma_width = input.width / 2;
-                        let chroma_height = input.height as usize / 2;
-                        if strides[0] < input.width
-                            || strides[1] < chroma_width
-                            || strides[2] < chroma_width
-                            || strides.iter().any(|stride| *stride > i32::MAX as u32)
-                        {
-                            return Err(VideoEncoderError::InvalidSoftwareFrame);
-                        }
-
-                        let y_len = strides[0] as usize * input.height as usize;
-                        let v_offset = y_len + strides[1] as usize * chroma_height;
-                        if data.len() < v_offset + strides[2] as usize * chroma_height {
-                            return Err(VideoEncoderError::InvalidSoftwareFrame);
-                        }
-
-                        let frame = self.frame.as_mut();
-
-                        frame.format = AV_PIX_FMT_YUV420P as i32;
-                        frame.width = input.width as i32;
-                        frame.height = input.height as i32;
-
-                        if unsafe { av_frame_get_buffer(frame, 32) } < 0 {
-                            return Err(VideoEncoderError::CreateFrame);
-                        }
-
-                        unsafe {
-                            av_image_copy(
-                                frame.data.as_mut_ptr(),
-                                frame.linesize.as_ptr(),
-                                [
-                                    data.as_ptr(),
-                                    data.as_ptr().add(y_len),
-                                    data.as_ptr().add(v_offset),
-                                ]
-                                .as_ptr(),
-                                strides.map(|stride| stride as i32).as_ptr(),
-                                AV_PIX_FMT_YUV420P,
-                                input.width as i32,
-                                input.height as i32,
-                            );
-                        }
-                    }
-                    VideoFramePayload::D3D11Texture { texture, .. } => {
-                        let buffer = texture
-                            .to_buffer(self.options.width, self.options.height)
-                            .map_err(|_| VideoEncoderError::InvalidSoftwareFrame)?;
-
-                        self.software_converter
-                            .as_mut()
-                            .ok_or(VideoEncoderError::CreateSoftwareConverter)?
-                            .convert(self.frame.as_mut(), &buffer.data, buffer.row_pitch)
-                            .map_err(|error| match error {
-                                SoftwareConverterError::Frame => VideoEncoderError::CreateFrame,
-                                SoftwareConverterError::Create
-                                | SoftwareConverterError::Convert => {
-                                    VideoEncoderError::ConvertSoftwareFrame
-                                }
-                            })?;
-                    }
-                };
-
-                self.frame.as_ptr()
-            }
-            _ => {
-                // Hardware encoders only accept textures created on the same
-                // Graphics instance. Cross-device sharing is intentionally out
-                // of scope for this path.
-                let VideoFramePayload::D3D11Texture {
-                    texture,
-                    array_index,
-                } = input.payload
-                else {
-                    return Err(VideoEncoderError::FrameKindMismatch);
-                };
-
-                if !Arc::ptr_eq(&self.graphics, texture.graphics()) {
-                    return Err(VideoEncoderError::TextureDeviceMismatch);
-                }
-
-                match texture.texture_format() {
-                    TextureFormat::BGRA | TextureFormat::RGBA => {
-                        // Convert directly into a newly allocated D3D11 hardware
-                        // frame so the encoder never observes a CPU buffer.
-                        if unsafe {
-                            av_hwframe_get_buffer(self.hardware_frames, self.frame.as_ptr(), 0)
-                        } < 0
-                        {
-                            return Err(VideoEncoderError::CreateFrameBuffer);
-                        }
-
-                        let target = self.frame.as_ref().data[0].cast::<c_void>();
-                        if target.is_null() {
-                            return Err(VideoEncoderError::CreateFrameBuffer);
-                        }
-
-                        unsafe { texture.convert_to_raw(target) }
-                            .map_err(|_| VideoEncoderError::TextureConversionFailed)?;
-                    }
-                    TextureFormat::NV12
-                        if texture.width() == self.options.width
-                            && texture.height() == self.options.height =>
-                    {
-                        // Wrap the independent Texture in an AVBufferRef. The
-                        // descriptor keeps its Arc alive until FFmpeg releases
-                        // every reference to this input frame.
-                        let texture_handle = texture.raw_handle();
-                        let descriptor = Box::into_raw(Box::new(D3D11FrameDescriptor {
-                            texture: texture_handle,
-                            index: array_index as usize,
-                            owner: texture,
-                        }))
-                        .cast::<u8>();
-
-                        let buffer = unsafe {
-                            av_buffer_create(
-                                descriptor,
-                                std::mem::size_of::<D3D11FrameDescriptor>(),
-                                Some(texture_owner_free),
-                                null_mut(),
-                                0,
-                            )
-                        };
-
-                        if buffer.is_null() {
-                            unsafe {
-                                drop(Box::from_raw(descriptor.cast::<D3D11FrameDescriptor>()));
-                            }
-
-                            return Err(VideoEncoderError::CreateFrameBuffer);
-                        }
-
-                        {
-                            let frame = self.frame.as_mut();
-
-                            frame.format = AV_PIX_FMT_D3D11 as i32;
-                            frame.width = self.options.width as i32;
-                            frame.height = self.options.height as i32;
-                            frame.data[0] = texture_handle.cast();
-                            frame.data[1] = array_index as usize as *mut u8;
-                            frame.extended_data = frame.data.as_mut_ptr();
-                            frame.buf[0] = buffer;
-                            frame.hw_frames_ctx = unsafe { av_buffer_ref(self.hardware_frames) };
-
-                            if frame.hw_frames_ctx.is_null() {
-                                return Err(VideoEncoderError::ReferenceHardwareFrames);
-                            }
-                        }
-                    }
-                    TextureFormat::NV12 => {
-                        return Err(VideoEncoderError::TextureSizeMismatch);
-                    }
-                }
-
-                match self.options.codec {
-                    VideoCodec::Qsv(_) => {
-                        let frame = self.frame.as_ref();
-
-                        // QSV consumes a derived hardware frame. The destination
-                        // frame retains the QSV frame context independently of
-                        // the source D3D11 frame.
-                        let derived_frame = self
-                            .derived_frame
-                            .as_mut()
-                            .ok_or(VideoEncoderError::CreateFrame)?
-                            .as_mut();
-
-                        {
-                            derived_frame.format = AV_PIX_FMT_QSV as i32;
-                            derived_frame.width = frame.width;
-                            derived_frame.height = frame.height;
-                            derived_frame.pict_type = frame.pict_type;
-                            derived_frame.flags = frame.flags;
-                            derived_frame.pts = frame.pts;
-                            derived_frame.hw_frames_ctx =
-                                unsafe { av_buffer_ref(self.derived_frames) };
-
-                            if derived_frame.hw_frames_ctx.is_null() {
-                                return Err(VideoEncoderError::ReferenceHardwareFrames);
-                            }
-                        }
-
-                        if unsafe {
-                            av_hwframe_map(
-                                derived_frame,
-                                self.frame.as_ptr(),
-                                AV_HWFRAME_MAP_READ as i32,
-                            )
-                        } < 0
-                        {
-                            return Err(VideoEncoderError::MapHardwareFrame);
-                        }
-
-                        derived_frame.extended_data = derived_frame.data.as_mut_ptr();
-
-                        derived_frame
-                    }
-                    VideoCodec::Nvidia(_) => self.frame.as_ptr(),
-                    _ => unreachable!(),
-                }
-            }
-        };
-
-        let result = match unsafe { avcodec_send_frame(self.context, encode_frame) } {
-            0 => Ok(Poll::Ready(())),
-            error if error == AVERROR(EAGAIN) => Ok(Poll::Pending),
-            _ => Err(VideoEncoderError::SendFrame),
-        };
-
-        {
-            self.frame.clear();
-
-            if let Some(derived_frame) = &mut self.derived_frame {
-                derived_frame.clear();
-            }
-        }
-
-        result
     }
 
     /// Polls the next encoded packet.
+    ///
+    /// The returned [`PacketRef`] borrows the encoder's reusable packet. Drain
+    /// packets until this method returns `Poll::Pending`; retaining a
+    /// `PacketRef` prevents the encoder from being borrowed mutably again.
     pub fn next_packet(&mut self) -> Result<Poll<PacketRef<'_>>, VideoEncoderError> {
-        match unsafe { avcodec_receive_packet(self.context, self.packet) } {
-            0 => Ok(Poll::Ready(PacketRef::from_raw(self.packet))),
-            error if error == AVERROR(EAGAIN) => Ok(Poll::Pending),
-            error => {
-                tracing::error!(target: "codec", error, "failed to receive FFmpeg packet");
-
-                Err(VideoEncoderError::ReadPacket)
-            }
+        match &mut self.encoder {
+            MultipleEncoder::Fallback(codec) => codec.next_packet(),
+            MultipleEncoder::Nvidia(codec) => codec.next_packet(),
+            MultipleEncoder::Qsv(codec) => codec.next_packet(),
         }
     }
 
-    /// Applies new rate-control targets without rebuilding the encoder.
+    /// Updates the active bitrate, maximum bitrate, and frame-rate target.
+    ///
+    /// The values are applied to the existing FFmpeg codec context without
+    /// rebuilding the hardware device or encoder. The public configuration is
+    /// updated only after the backend accepts the new values, so a rejected
+    /// update leaves the encoder in its previous state. The configured
+    /// `min_bitrate` remains the lower bound.
+    ///
+    /// `fps` is a target used by FFmpeg rate control. It does not by itself
+    /// drop source frames; the caller remains responsible for source-level
+    /// frame pacing and backpressure.
+    ///
+    /// ```no_run
+    /// # use nictus_codec::VideoEncoder;
+    /// # fn tune(encoder: &mut VideoEncoder) -> Result<(), Box<dyn std::error::Error>> {
+    /// encoder.set_rates(2_000_000, 4_000_000, 30)?;
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn set_rates(
         &mut self,
         bitrate: u32,
         max_bitrate: u32,
         fps: u32,
     ) -> Result<(), VideoEncoderError> {
-        if bitrate == 0 || max_bitrate < bitrate {
+        if bitrate == 0
+            || bitrate < self.options.min_bitrate
+            || max_bitrate < self.options.min_bitrate
+            || max_bitrate < bitrate
+        {
             return Err(VideoEncoderError::InvalidBitrate);
         }
 
@@ -708,74 +489,31 @@ impl VideoEncoder {
             return Err(VideoEncoderError::InvalidFrameRate);
         }
 
+        let fps = fps.min(u8::MAX as u32);
+
+        match &mut self.encoder {
+            MultipleEncoder::Fallback(codec) => codec.set_rates(bitrate, max_bitrate, fps)?,
+            MultipleEncoder::Nvidia(codec) => codec.set_rates(bitrate, max_bitrate, fps)?,
+            MultipleEncoder::Qsv(codec) => codec.set_rates(bitrate, max_bitrate, fps)?,
+        };
+
         self.options.bitrate = bitrate;
         self.options.max_bitrate = max_bitrate;
-        self.options.fps = fps.min(u8::MAX as u32) as u8;
-
-        let context = unsafe { &mut *self.context };
-
-        context.bit_rate = i64::from(bitrate);
-        context.rc_max_rate = i64::from(max_bitrate);
-        context.rc_buffer_size = (bitrate / 8).min(i32::MAX as u32) as i32;
-        context.framerate = unsafe { av_make_q(fps as i32, 1) };
+        self.options.fps = fps as u8;
 
         Ok(())
     }
 
-    /// Signals end-of-input so the encoder can emit delayed packets.
+    /// Signals end-of-input so FFmpeg can flush delayed packets.
+    ///
+    /// Keep polling [`next_packet`](Self::next_packet) after flushing. This
+    /// method may be called only when no frame is being submitted concurrently;
+    /// `VideoEncoder` is intentionally not `Sync`.
     pub fn flush(&mut self) -> Result<(), VideoEncoderError> {
-        match unsafe { avcodec_send_frame(self.context, null_mut()) } {
-            0 | AVERROR_EOF => Ok(()),
-            error if error == AVERROR(EAGAIN) => Ok(()),
-            _ => Err(VideoEncoderError::Flush),
-        }
-    }
-}
-
-impl Drop for VideoEncoder {
-    fn drop(&mut self) {
-        // Freeing the codec context first releases any references it owns to
-        // hw_frames_ctx. The underlying hardware buffers are then released by
-        // the remaining fields exactly once.
-
-        tracing::debug!(
-            target: "codec.lifecycle",
-            implementation = self.options.codec.codec_name(),
-            options = ?self.options,
-            "releasing FFmpeg video encoder resources"
-        );
-
-        if !self.context.is_null() {
-            unsafe {
-                avcodec_free_context(&mut self.context);
-            }
-        }
-
-        {
-            self.frame.clear();
-
-            if let Some(derived_frame) = &mut self.derived_frame {
-                derived_frame.clear();
-            }
-        }
-
-        for context in [
-            &mut self.derived_frames,
-            &mut self.derived_device,
-            &mut self.hardware_frames,
-            &mut self.hardware_device,
-        ] {
-            if !context.is_null() {
-                unsafe {
-                    av_buffer_unref(context);
-                }
-            }
-        }
-
-        if !self.packet.is_null() {
-            unsafe {
-                av_packet_free(&mut self.packet);
-            }
+        match &mut self.encoder {
+            MultipleEncoder::Fallback(codec) => codec.flush(),
+            MultipleEncoder::Nvidia(codec) => codec.flush(),
+            MultipleEncoder::Qsv(codec) => codec.flush(),
         }
     }
 }
