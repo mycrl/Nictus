@@ -14,11 +14,11 @@ use codec::{VideoFrame, VideoFrameType};
 use crate::cxx::{
     ICodecEncodedImage, ICodecEncoderInfo, ICodecImplementationNameCapacity,
     ICodecRateControlParameters, ICodecSdpVideoFormat, ICodecStatus, ICodecStatusInvalidArgument,
-    ICodecStatusOk, ICodecVideoCodecAV1, ICodecVideoCodecH264, ICodecVideoCodecId,
-    ICodecVideoCodecMode, ICodecVideoCodecModeScreenshare, ICodecVideoCodecSettings,
-    ICodecVideoDecoderOptions, ICodecVideoDecoderSettings, ICodecVideoEncoderOptions,
-    ICodecVideoFormatList, ICodecVideoFrameType, ICodecVideoFrameTypeDelta,
-    ICodecVideoFrameTypeKey,
+    ICodecStatusOk, ICodecVideoCodecAV1, ICodecVideoCodecH264, ICodecVideoCodecH265,
+    ICodecVideoCodecId, ICodecVideoCodecMode, ICodecVideoCodecModeScreenshare,
+    ICodecVideoCodecSettings, ICodecVideoDecoderOptions, ICodecVideoDecoderSettings,
+    ICodecVideoEncoderOptions, ICodecVideoFormatList, ICodecVideoFrameType,
+    ICodecVideoFrameTypeDelta, ICodecVideoFrameTypeKey,
 };
 
 pub use codec::VideoCodecId;
@@ -65,9 +65,9 @@ impl std::error::Error for ICodecError {}
 
 /// One codec format offered by a factory.
 ///
-/// Each Rust factory serves one canonical profile: H.264 High or AV1 Profile 0.
-/// The C++ adapter expands the identity into the WebRTC-specific SDP parameters
-/// and validates them before creating or querying an encoder.
+/// Each Rust factory serves one canonical profile: H.264 High, HEVC Main, or
+/// AV1 Profile 0. The C++ adapter expands the identity into the WebRTC-specific
+/// SDP parameters and validates them before creating or querying an encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ISdpVideoFormat {
     /// Codec advertised by the factory.
@@ -91,7 +91,10 @@ impl ISdpVideoFormat {
                 Some(Self::new(VideoCodecId::AV1))
             }
             value if value == ICodecVideoCodecH264 as ICodecVideoCodecId => {
-                Some(Self::new(VideoCodecId::H264))
+                Some(Self::new(VideoCodecId::AVC))
+            }
+            value if value == ICodecVideoCodecH265 as ICodecVideoCodecId => {
+                Some(Self::new(VideoCodecId::HEVC))
             }
             _ => None,
         }
@@ -100,7 +103,8 @@ impl ISdpVideoFormat {
     fn to_raw(self) -> ICodecVideoCodecId {
         match self.codec_id {
             VideoCodecId::AV1 => ICodecVideoCodecAV1 as ICodecVideoCodecId,
-            VideoCodecId::H264 => ICodecVideoCodecH264 as ICodecVideoCodecId,
+            VideoCodecId::AVC => ICodecVideoCodecH264 as ICodecVideoCodecId,
+            VideoCodecId::HEVC => ICodecVideoCodecH265 as ICodecVideoCodecId,
         }
     }
 

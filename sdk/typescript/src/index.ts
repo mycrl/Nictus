@@ -49,7 +49,7 @@ export type {
 export type { AdaptiveJitterBufferOptions } from "./adaptive-jitter-buffer.js";
 
 /** Codec selected for one inbound video stream. */
-export type StreamCodec = "h264" | "av1";
+export type StreamCodec = "h264" | "hevc" | "av1";
 
 /** Encoded video dimensions requested for one streaming connection. */
 export interface StreamResolution {

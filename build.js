@@ -53,11 +53,7 @@ const FFMPEG_URL =
     `https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/` +
     `autobuild-2026-11-18-12-39/${FFMPEG_ARCHIVE}`;
 
-if (
-    command !== "setup" &&
-    command !== "build" &&
-    command !== "gateway"
-) {
+if (command !== "setup" && command !== "build" && command !== "gateway") {
     fail(`unknown command "${command}"; expected setup, build, or gateway`);
 }
 
@@ -189,7 +185,7 @@ async function ensureWebRtc() {
             "rtc_include_tests=false",
             "rtc_build_examples=false",
             "use_custom_libcxx=false",
-            "rtc_use_h264=false",
+            "rtc_use_h264=true",
             "rtc_use_h265=true",
         ].join(" ");
 

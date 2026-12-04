@@ -186,7 +186,7 @@ node.toml
 - Public gateway APIs use Rust serde types; generated protobuf types remain
   private.
 - A `crates/streaming/cxx/rtc.h` layout or semantic change updates both ABI
-  version constants. They are currently version 19.
+  version constants. They are currently version 20.
 - Node codecs are advertised only after probing implementations on the shared
   `Graphics` device. Do not advertise a codec that has no usable encoder.
 - Resolutions and frame rates come from `node.toml`. Browser bitrate is a

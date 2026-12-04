@@ -72,8 +72,8 @@ impl Node {
             config.server.name.clone(),
             VideoCapabilities {
                 codecs: {
-                    let mut codecs = Vec::with_capacity(2);
-                    for codec in [VideoCodec::H264, VideoCodec::Av1] {
+                    let mut codecs = Vec::with_capacity(3);
+                    for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
                         if config.streaming.codec_enabled(codec) {
                             codecs.push(codec);
                         }

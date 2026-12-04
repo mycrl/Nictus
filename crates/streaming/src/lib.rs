@@ -98,7 +98,7 @@ use crate::codec::VideoCodecId;
 ///
 /// [`initialize`] compares it with `rtc_get_abi_version`. A mismatch means the
 /// loaded `rtc` library cannot be used with this crate.
-pub const ABI_VERSION: u32 = 19;
+pub const ABI_VERSION: u32 = 20;
 
 /// One supported output resolution.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]

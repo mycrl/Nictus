@@ -225,7 +225,14 @@ export default function NodesPage() {
 }
 
 function codecName(codec: VideoCodec): string {
-    return codec === "av1" ? "AV1" : "H.264";
+    switch (codec) {
+        case "av1":
+            return "AV1";
+        case "hevc":
+            return "H.265";
+        default:
+            return "H.264";
+    }
 }
 
 function formatResolution(resolution: VideoResolution): string {

@@ -30,6 +30,7 @@ const WEBRTC_DEFINES: &[(&str, Option<&str>)] = &[
     ("WEBRTC_ENABLE_PROTOBUF", Some("1")),
     ("WEBRTC_INCLUDE_INTERNAL_AUDIO_DEVICE", None),
     ("RTC_ENABLE_VP9", None),
+    ("RTC_ENABLE_H265", None),
     ("WEBRTC_HAVE_SCTP", None),
     ("WEBRTC_LIBRARY_IMPL", None),
     ("WEBRTC_NON_STATIC_TRACE_EVENT_HANDLERS", Some("0")),

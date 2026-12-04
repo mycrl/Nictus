@@ -5,6 +5,7 @@ package nictus.gateway;
 enum VideoCodec {
     VIDEO_CODEC_H264 = 0;
     VIDEO_CODEC_AV1 = 1;
+    VIDEO_CODEC_HEVC = 2;
 }
 
 message VideoResolution {

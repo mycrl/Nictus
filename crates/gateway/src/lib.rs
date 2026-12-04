@@ -57,6 +57,8 @@ use serde::{Deserialize, Serialize};
 pub enum VideoCodec {
     /// ITU-T H.264.
     H264,
+    /// ITU-T H.265/HEVC.
+    Hevc,
     /// AOMedia AV1.
     Av1,
 }
@@ -65,6 +67,7 @@ impl From<VideoCodec> for proto::VideoCodec {
     fn from(codec: VideoCodec) -> Self {
         match codec {
             VideoCodec::H264 => Self::H264,
+            VideoCodec::Hevc => Self::Hevc,
             VideoCodec::Av1 => Self::Av1,
         }
     }
@@ -76,6 +79,7 @@ impl TryFrom<proto::VideoCodec> for VideoCodec {
     fn try_from(codec: proto::VideoCodec) -> Result<Self, Self::Error> {
         match codec {
             proto::VideoCodec::H264 => Ok(Self::H264),
+            proto::VideoCodec::Hevc => Ok(Self::Hevc),
             proto::VideoCodec::Av1 => Ok(Self::Av1),
         }
     }

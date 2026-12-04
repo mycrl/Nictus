@@ -72,7 +72,7 @@ pub struct VideoCodecCatalog;
 impl VideoCodecCatalog {
     /// Returns every codec with an encoder available on `graphics`.
     pub fn available(graphics: &Arc<Graphics>) -> Vec<VideoCodecInfo> {
-        [VideoCodecId::H264, VideoCodecId::AV1]
+        [VideoCodecId::AVC, VideoCodecId::HEVC, VideoCodecId::AV1]
             .into_iter()
             .filter_map(|id| {
                 let encoders = Self::encoder_implementations(id, graphics);
@@ -80,7 +80,8 @@ impl VideoCodecCatalog {
                     id,
                     sdp_name: match id {
                         VideoCodecId::AV1 => "AV1",
-                        VideoCodecId::H264 => "H264",
+                        VideoCodecId::AVC => "H264",
+                        VideoCodecId::HEVC => "H265",
                     },
                     encoder_available: true,
                     encoder_hardware: encoders

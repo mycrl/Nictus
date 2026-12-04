@@ -227,7 +227,7 @@ impl Streaming {
             }
         }
 
-        for codec in [VideoCodec::H264, VideoCodec::Av1] {
+        for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
             if self.encoder_name(codec).is_some() && !self.codec_enabled(codec) {
                 bail!("streaming.encoders configures disabled codec {codec:?}");
             }
@@ -239,13 +239,15 @@ impl Streaming {
     fn encoder_name(&self, codec: VideoCodec) -> Option<&str> {
         match codec {
             VideoCodec::H264 => self.encoders.h264.as_deref(),
+            VideoCodec::Hevc => self.encoders.hevc.as_deref(),
             VideoCodec::Av1 => self.encoders.av1.as_deref(),
         }
     }
 
     fn codec_id(codec: VideoCodec) -> VideoCodecId {
         match codec {
-            VideoCodec::H264 => VideoCodecId::H264,
+            VideoCodec::H264 => VideoCodecId::AVC,
+            VideoCodec::Hevc => VideoCodecId::HEVC,
             VideoCodec::Av1 => VideoCodecId::AV1,
         }
     }
@@ -255,7 +257,7 @@ impl Streaming {
     }
 
     fn default_codecs() -> Vec<VideoCodec> {
-        vec![VideoCodec::H264, VideoCodec::Av1]
+        vec![VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1]
     }
 }
 
@@ -274,6 +276,8 @@ impl Default for Streaming {
 pub struct Encoders {
     /// Exact FFmpeg encoder name for H.264.
     pub h264: Option<String>,
+    /// Exact FFmpeg encoder name for HEVC.
+    pub hevc: Option<String>,
     /// Exact FFmpeg encoder name for AV1.
     pub av1: Option<String>,
 }

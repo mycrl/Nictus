@@ -4,8 +4,9 @@ use std::{ptr::null_mut, task::Poll};
 
 use convert::{SoftwareConverter, SoftwareConverterError};
 use ffmpeg_sys_next::{
-    AV_CODEC_FLAG_LOW_DELAY, AV_FRAME_FLAG_KEY, AV_PROFILE_H264_HIGH, AVCodec, AVCodecContext,
-    AVCodecID::AV_CODEC_ID_H264,
+    AV_CODEC_FLAG_LOW_DELAY, AV_FRAME_FLAG_KEY, AV_PROFILE_H264_HIGH, AV_PROFILE_HEVC_MAIN,
+    AVCodec, AVCodecContext,
+    AVCodecID::{AV_CODEC_ID_H264, AV_CODEC_ID_HEVC},
     AVERROR, AVERROR_EOF, AVFrame, AVPacket,
     AVPictureType::{AV_PICTURE_TYPE_I, AV_PICTURE_TYPE_NONE},
     AVPixelFormat::AV_PIX_FMT_YUV420P,
@@ -75,8 +76,10 @@ impl Encoder {
         context.pix_fmt = AV_PIX_FMT_YUV420P;
         context.thread_count = 0;
 
-        if unsafe { &*codec }.id == AV_CODEC_ID_H264 {
-            context.profile = AV_PROFILE_H264_HIGH;
+        match unsafe { &*codec }.id {
+            AV_CODEC_ID_H264 => context.profile = AV_PROFILE_H264_HIGH,
+            AV_CODEC_ID_HEVC => context.profile = AV_PROFILE_HEVC_MAIN,
+            _ => {}
         }
 
         let mut av_options = AVOptions::new();

@@ -1,7 +1,7 @@
 import init, { Gateway as NativeGateway } from "./dist/index.js";
 
 /** Video codec accepted by a streaming profile. */
-export type VideoCodec = "h264" | "av1";
+export type VideoCodec = "h264" | "hevc" | "av1";
 
 /** One output resolution supported by a host. */
 export interface VideoResolution {

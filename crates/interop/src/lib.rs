@@ -32,7 +32,7 @@ use streaming::{
 ///
 /// assert_eq!(
 ///     VideoCodec::H264.into_streaming(),
-///     VideoCodecId::H264
+///     VideoCodecId::AVC
 /// );
 /// ```
 pub trait IntoStreaming {
@@ -68,7 +68,8 @@ impl IntoStreaming for GatewayVideoCodec {
 
     fn into_streaming(self) -> Self::Output {
         match self {
-            Self::H264 => VideoCodecId::H264,
+            Self::H264 => VideoCodecId::AVC,
+            Self::Hevc => VideoCodecId::HEVC,
             Self::Av1 => VideoCodecId::AV1,
         }
     }
@@ -79,7 +80,8 @@ impl IntoGateway for VideoCodecId {
 
     fn into_gateway(self) -> Self::Output {
         match self {
-            Self::H264 => GatewayVideoCodec::H264,
+            Self::AVC => GatewayVideoCodec::H264,
+            Self::HEVC => GatewayVideoCodec::Hevc,
             Self::AV1 => GatewayVideoCodec::Av1,
         }
     }

@@ -137,7 +137,7 @@ pub enum VideoEncoderError {
 /// };
 ///
 /// let options = VideoEncoderOptions {
-///     codec: VideoCodec::Nvidia(VideoCodecType::Encoder(VideoCodecId::H264)),
+///     codec: VideoCodec::Nvidia(VideoCodecType::Encoder(VideoCodecId::AVC)),
 ///     width: 1280,
 ///     height: 720,
 ///     fps: 30,
@@ -206,7 +206,7 @@ impl VideoCodec {
     /// use nictus_codec::{VideoCodec, VideoCodecId, VideoCodecType};
     ///
     /// let codec = VideoCodec::Nvidia(
-    ///     VideoCodecType::Encoder(VideoCodecId::H264),
+    ///     VideoCodecType::Encoder(VideoCodecId::AVC),
     /// );
     /// let options = codec.encoder_options();
     ///
@@ -218,7 +218,7 @@ impl VideoCodec {
     /// ```
     pub fn encoder_options(&self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::Nvidia(VideoCodecType::Encoder(VideoCodecId::H264)) => &[
+            Self::Nvidia(VideoCodecType::Encoder(VideoCodecId::AVC)) => &[
                 ("preset", "p4"),
                 ("tune", "ull"),
                 ("zerolatency", "1"),
@@ -248,7 +248,22 @@ impl VideoCodec {
                 ("aq-strength", "8"),
                 ("multipass", "qres"),
             ],
-            Self::Qsv(VideoCodecType::Encoder(VideoCodecId::H264)) => &[
+            Self::Nvidia(VideoCodecType::Encoder(VideoCodecId::HEVC)) => &[
+                ("preset", "p4"),
+                ("tune", "ull"),
+                ("zerolatency", "1"),
+                ("delay", "0"),
+                ("rc", "cbr"),
+                ("rc-lookahead", "0"),
+                ("forced-idr", "1"),
+                ("strict_gop", "1"),
+                ("spatial-aq", "1"),
+                ("temporal-aq", "1"),
+                ("aq-strength", "8"),
+                ("multipass", "qres"),
+                ("profile", "main"),
+            ],
+            Self::Qsv(VideoCodecType::Encoder(VideoCodecId::AVC)) => &[
                 ("preset", "veryfast"),
                 ("async_depth", "1"),
                 ("forced_idr", "1"),
@@ -260,13 +275,25 @@ impl VideoCodec {
                 ("async_depth", "1"),
                 ("forced_idr", "1"),
             ],
-            Self::Fallback(VideoCodecType::Encoder(VideoCodecId::H264)) => &[
+            Self::Qsv(VideoCodecType::Encoder(VideoCodecId::HEVC)) => &[
+                ("preset", "veryfast"),
+                ("async_depth", "1"),
+                ("forced_idr", "1"),
+                ("low_delay_brc", "1"),
+                ("profile", "main"),
+            ],
+            Self::Fallback(VideoCodecType::Encoder(VideoCodecId::AVC)) => &[
                 ("profile", "high"),
                 ("coder", "cabac"),
                 ("preset", "ultrafast"),
                 ("tune", "zerolatency"),
             ],
             Self::Fallback(VideoCodecType::Encoder(VideoCodecId::AV1)) => &[("speed", "10")],
+            Self::Fallback(VideoCodecType::Encoder(VideoCodecId::HEVC)) => &[
+                ("preset", "ultrafast"),
+                ("tune", "zerolatency"),
+                ("profile", "main"),
+            ],
         }
     }
 }
@@ -368,7 +395,7 @@ impl VideoEncoder {
     /// let graphics = Arc::new(Graphics::new()?);
     /// let encoder = VideoEncoder::new(
     ///     VideoEncoderOptions {
-    ///         codec: VideoCodec::Nvidia(VideoCodecType::Encoder(VideoCodecId::H264)),
+    ///         codec: VideoCodec::Nvidia(VideoCodecType::Encoder(VideoCodecId::AVC)),
     ///         width: 1920,
     ///         height: 1080,
     ///         fps: 60,

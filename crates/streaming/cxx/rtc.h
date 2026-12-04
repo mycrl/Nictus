@@ -27,7 +27,7 @@
 #endif
 
 // ABI version reported by rtc_get_abi_version.
-#define LIBRTC_ABI_VERSION 19
+#define LIBRTC_ABI_VERSION 20
 
 #ifdef __cplusplus
 extern "C"
@@ -930,7 +930,8 @@ extern "C"
      * Stable codec identifiers used on the C ABI.
      *
      * These are bridge values, not Rust enum discriminants. The bridge maps
-     * them to VideoCodecId and to the WebRTC SDP names "AV1" and "H264".
+     * them to VideoCodecId and to the WebRTC SDP names "AV1", "H264", and
+     * "H265".
      */
     typedef int32_t ICodecVideoCodecId;
     enum
@@ -938,6 +939,7 @@ extern "C"
         ICodecVideoCodecUnknown = 0,
         ICodecVideoCodecAV1 = 1,
         ICodecVideoCodecH264 = 2,
+        ICodecVideoCodecH265 = 3,
     };
 
     /** Frame classification used by codec::VideoFrameType. */
@@ -966,6 +968,7 @@ extern "C"
      *
      *   ICodecVideoCodecAV1  -> "AV1"
      *   ICodecVideoCodecH264 -> "H264"
+     *   ICodecVideoCodecH265 -> "H265"
      *
      * Size: 4 bytes.
      */

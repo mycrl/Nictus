@@ -57,6 +57,8 @@ const char *ToSdpName(ICodecVideoCodecId codec)
         return "AV1";
     case ICodecVideoCodecH264:
         return "H264";
+    case ICodecVideoCodecH265:
+        return "H265";
     default:
         return nullptr;
     }
@@ -72,6 +74,11 @@ std::optional<ICodecVideoCodecId> ToCodecId(const webrtc::SdpVideoFormat &format
     if (format.name == "H264")
     {
         return ICodecVideoCodecH264;
+    }
+
+    if (format.name == "H265")
+    {
+        return ICodecVideoCodecH265;
     }
 
     return std::nullopt;
@@ -98,6 +105,8 @@ std::optional<webrtc::SdpVideoFormat> ToCanonicalFormat(ICodecVideoCodecId codec
     }
     case ICodecVideoCodecAV1:
         return webrtc::SdpVideoFormat::AV1Profile0();
+    case ICodecVideoCodecH265:
+        return webrtc::SdpVideoFormat::H265();
     default:
         return std::nullopt;
     }
@@ -117,6 +126,8 @@ std::optional<ICodecVideoCodecId> ToCodecId(webrtc::VideoCodecType codec)
         return ICodecVideoCodecAV1;
     case webrtc::VideoCodecType::kVideoCodecH264:
         return ICodecVideoCodecH264;
+    case webrtc::VideoCodecType::kVideoCodecH265:
+        return ICodecVideoCodecH265;
     default:
         return std::nullopt;
     }

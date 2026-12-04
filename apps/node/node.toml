@@ -26,11 +26,12 @@ enabled = true
 
 [streaming]
 ice-candidate-pool-size = 4
-# Codecs advertised to browsers. Valid values: "h264", "av1".
-codecs = ["h264", "av1"]
+# Codecs advertised to browsers. Valid values: "h264", "hevc", "av1".
+codecs = ["h264", "hevc", "av1"]
 
 [streaming.encoders]
 # Optional exact FFmpeg encoder overrides. Leave unset for automatic selection.
 # Valid values are limited to encoders detected on this machine.
 # h264 = "h264_nvenc" # h264_nvenc, h264_qsv, libx264
+# hevc = "hevc_nvenc" # hevc_nvenc, hevc_qsv, libx265
 # av1 = "av1_nvenc"   # av1_nvenc, av1_qsv, librav1e

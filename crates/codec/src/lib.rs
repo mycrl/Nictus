@@ -43,7 +43,7 @@
 //!     graphics: Arc<Graphics>,
 //! ) -> Result<(), Box<dyn std::error::Error>> {
 //!     let mut encoder = VideoEncoder::new(VideoEncoderOptions {
-//!         codec: VideoCodec::Nvidia(VideoCodecType::Encoder(VideoCodecId::H264)),
+//!         codec: VideoCodec::Nvidia(VideoCodecType::Encoder(VideoCodecId::AVC)),
 //!         width: 1920,
 //!         height: 1080,
 //!         fps: 60,
@@ -100,10 +100,11 @@ pub use encoder::{VideoEncoder, VideoEncoderError, VideoEncoderOptions};
 
 /// A video codec identity exposed by this crate.
 ///
-/// `H264` is the broad-compatibility choice. `AV1` can provide better
-/// compression efficiency but requires both an available AV1 encoder and a
-/// browser decoder. Codec selection is intentionally separate from backend
-/// selection; [`VideoCodec`] combines the two.
+/// `AVC` is the broad-compatibility choice. `HEVC` provides better compression
+/// with wider hardware support than AV1. `AV1` can provide the best compression
+/// efficiency but requires an available AV1 encoder and browser decoder.
+/// Codec selection is intentionally separate from backend selection;
+/// [`VideoCodec`] combines the two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VideoCodecId {
     /// AOMedia AV1.
@@ -111,7 +112,10 @@ pub enum VideoCodecId {
     AV1,
     /// ITU-T H.264/AVC.
     #[serde(rename = "h264")]
-    H264,
+    AVC,
+    /// ITU-T H.265/HEVC.
+    #[serde(rename = "h265")]
+    HEVC,
 }
 
 /// Whether a frame must be encoded independently or may reference earlier frames.
@@ -334,12 +338,12 @@ impl VideoCodec {
     /// use nictus_codec::{VideoCodec, VideoCodecId, VideoCodecType};
     ///
     /// let codec = VideoCodec::Fallback(
-    ///     VideoCodecType::Encoder(VideoCodecId::H264),
+    ///     VideoCodecType::Encoder(VideoCodecId::AVC),
     /// );
     ///
     /// assert_eq!(
     ///     codec.ty(),
-    ///     VideoCodecType::Encoder(VideoCodecId::H264),
+    ///     VideoCodecType::Encoder(VideoCodecId::AVC),
     /// );
     /// ```
     pub fn ty(&self) -> VideoCodecType {
@@ -356,7 +360,7 @@ impl VideoCodec {
     /// use nictus_codec::{VideoCodec, VideoCodecId, VideoCodecType};
     ///
     /// let codec = VideoCodec::Nvidia(
-    ///     VideoCodecType::Encoder(VideoCodecId::H264),
+    ///     VideoCodecType::Encoder(VideoCodecId::AVC),
     /// );
     ///
     /// assert_eq!(codec.codec_name(), "h264_nvenc");
@@ -366,19 +370,22 @@ impl VideoCodec {
             Self::Nvidia(ty) => match ty {
                 VideoCodecType::Encoder(id) => match id {
                     VideoCodecId::AV1 => "av1_nvenc",
-                    VideoCodecId::H264 => "h264_nvenc",
+                    VideoCodecId::AVC => "h264_nvenc",
+                    VideoCodecId::HEVC => "hevc_nvenc",
                 },
             },
             Self::Qsv(ty) => match ty {
                 VideoCodecType::Encoder(id) => match id {
                     VideoCodecId::AV1 => "av1_qsv",
-                    VideoCodecId::H264 => "h264_qsv",
+                    VideoCodecId::AVC => "h264_qsv",
+                    VideoCodecId::HEVC => "hevc_qsv",
                 },
             },
             Self::Fallback(ty) => match ty {
                 VideoCodecType::Encoder(id) => match id {
                     VideoCodecId::AV1 => "librav1e",
-                    VideoCodecId::H264 => "libx264",
+                    VideoCodecId::AVC => "libx264",
+                    VideoCodecId::HEVC => "libx265",
                 },
             },
         }
@@ -401,7 +408,7 @@ impl VideoCodec {
 /// let graphics = Arc::new(Graphics::new()?);
 /// let probe = RuntimeCodecProbe::new(graphics);
 /// let codecs = probe.probe(
-///     VideoCodecType::Encoder(VideoCodecId::H264),
+///     VideoCodecType::Encoder(VideoCodecId::AVC),
 /// );
 ///
 /// assert!(!codecs.is_empty());
