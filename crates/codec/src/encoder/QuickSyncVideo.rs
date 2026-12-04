@@ -18,10 +18,7 @@ use ffmpeg_sys_next::{
     avcodec_open2, avcodec_receive_packet, avcodec_send_frame,
 };
 
-use hal::{
-    Graphics, TextureFormat,
-    windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE},
-};
+use hal::{Graphics, TextureFormat};
 
 use crate::{
     AVOptions, PacketRef, VideoEncoderError, VideoEncoderOptions, VideoFrame, VideoFramePayload,
@@ -86,7 +83,6 @@ impl Encoder {
 
         device.device = this.graphics.retain_device_handle() as *mut _;
         device.device_context = this.graphics.retain_context_handle() as *mut _;
-        device.BindFlags = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
 
         if unsafe { av_hwdevice_ctx_init(this.device) } < 0 {
             return Err(VideoEncoderError::InitHardwareDevice);
@@ -234,9 +230,6 @@ impl Encoder {
         let frame = unsafe { &mut *self.frame };
         let derived_frame = unsafe { &mut *self.derived_frame };
 
-        frame.width = input.width as i32;
-        frame.height = input.height as i32;
-        frame.format = AV_PIX_FMT_D3D11 as i32;
         frame.pts = (u128::from(input.timestamp_us) * 90 / 1000).min(i64::MAX as u128) as i64;
         frame.pict_type = if input.ty == VideoFrameType::Key {
             AV_PICTURE_TYPE_I

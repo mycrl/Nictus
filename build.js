@@ -37,6 +37,7 @@ const streamingBuildDir = path.join(streamingCxxDir, "build");
 const thirdPartyDir = path.join(root, "third_party");
 const streamingThirdPartyDir = thirdPartyDir;
 const depotToolsDir = path.join(streamingThirdPartyDir, "depot_tools");
+const depotToolsBootstrapDir = path.join(depotToolsDir, "bootstrap");
 const webRtcRoot = path.join(streamingThirdPartyDir, "webrtc");
 const webRtcSourceDir = path.join(webRtcRoot, "src");
 const ffmpegDir = path.join(streamingThirdPartyDir, "ffmpeg");
@@ -47,11 +48,23 @@ const libplaceboInstallDir = path.join(convertThirdPartyDir, "libplacebo-install
 const gatewayWasmOutput = path.join(root, "crates", "gateway", "dist");
 
 const WEBRTC_BRANCH = "branch-heads/8037";
+const WEBRTC_ARGS = {
+    is_debug: false,
+    is_component_build: false,
+    use_lld: false,
+    treat_warnings_as_errors: false,
+    use_rtti: true,
+    rtc_include_tests: false,
+    rtc_build_examples: false,
+    use_custom_libcxx: false,
+    rtc_use_h264: true,
+    rtc_use_h265: true,
+};
 const LIBPLACEBO_VERSION = "v7.387.0";
-const FFMPEG_ARCHIVE = "ffmpeg-n8.1.3-36-ge22a4510c9-win64-lgpl-shared-8.1.zip";
+const FFMPEG_ARCHIVE = "ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip";
 const FFMPEG_URL =
     `https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/` +
-    `autobuild-2026-11-18-12-39/${FFMPEG_ARCHIVE}`;
+    `latest/${FFMPEG_ARCHIVE}`;
 
 if (command !== "setup" && command !== "build" && command !== "gateway") {
     fail(`unknown command "${command}"; expected setup, build, or gateway`);
@@ -147,7 +160,16 @@ async function setupStreamingDependencies() {
 }
 
 async function ensureWebRtc() {
-    if (!existsSyncNative(path.join(webRtcSourceDir, "out", webRtcProfile, "obj", "webrtc.lib"))) {
+    const outputDirectory = path.join(webRtcSourceDir, "out", webRtcProfile);
+    const library = path.join(outputDirectory, "obj", "webrtc.lib");
+    const buildStamp = path.join(outputDirectory, ".nictus-webrtc-build.json");
+    const expectedBuild = JSON.stringify({
+        branch: WEBRTC_BRANCH,
+        args: WEBRTC_ARGS,
+    });
+    const build = existsSyncNative(buildStamp) ? await readFile(buildStamp, "utf8") : undefined;
+
+    if (!existsSyncNative(library) || build !== expectedBuild) {
         if (!existsSyncNative(path.join(depotToolsDir, "fetch.bat"))) {
             await mkdir(streamingThirdPartyDir, { recursive: true });
 
@@ -159,49 +181,74 @@ async function ensureWebRtc() {
         }
 
         const environment = depotToolsEnvironment();
-        if (!existsSyncNative(path.join(webRtcSourceDir, ".git"))) {
+        if (!existsSyncNative(path.join(depotToolsDir, "python3_bin_reldir.txt"))) {
+            runCmd("win_tools.bat", [], {
+                cwd: depotToolsBootstrapDir,
+                env: environment,
+            });
+
+            if (!existsSyncNative(path.join(depotToolsDir, "python3_bin_reldir.txt"))) {
+                throw new Error(
+                    "depot_tools initialization did not produce python3_bin_reldir.txt",
+                );
+            }
+        }
+
+        const sourceExists = existsSyncNative(path.join(webRtcSourceDir, ".git"));
+        if (!sourceExists) {
             await mkdir(webRtcRoot, { recursive: true });
-            runCmd(path.join(depotToolsDir, "fetch.bat"), ["--nohooks", "webrtc"], {
+            runCmd("fetch.bat", ["--nohooks", "webrtc"], {
                 cwd: webRtcRoot,
                 env: environment,
             });
         }
 
-        run("git", ["-C", webRtcSourceDir, "checkout", WEBRTC_BRANCH], {
-            env: environment,
-        });
+        const dependenciesReady = [
+            path.join(webRtcSourceDir, "third_party", "protobuf", "BUILD.gn"),
+            path.join(
+                webRtcSourceDir,
+                "third_party",
+                "rust",
+                "cxx",
+                "chromium_integration",
+                "rust_cxx.gni",
+            ),
+        ].every((dependency) => existsSyncNative(dependency));
+        if (!sourceExists || !dependenciesReady) {
+            run("git", ["checkout", WEBRTC_BRANCH], {
+                cwd: webRtcSourceDir,
+                env: environment,
+            });
 
-        runCmd(path.join(depotToolsDir, "gclient.bat"), ["sync"], {
+            runCmd("gclient.bat", ["sync"], {
+                cwd: webRtcSourceDir,
+                env: environment,
+            });
+        }
+
+        await patchWebRtcSources();
+
+        const gnArgs = Object.entries(WEBRTC_ARGS)
+            .map(([name, value]) => `${name}=${value}`)
+            .join(" ");
+
+        runCmd("gn.bat", ["gen", `out/${webRtcProfile}`, `--args=${gnArgs}`], {
             cwd: webRtcSourceDir,
             env: environment,
         });
 
-        const gnArgs = [
-            "is_debug=false",
-            "is_component_build=false",
-            "use_lld=false",
-            "treat_warnings_as_errors=false",
-            "use_rtti=true",
-            "rtc_include_tests=false",
-            "rtc_build_examples=false",
-            "use_custom_libcxx=false",
-            "rtc_use_h264=true",
-            "rtc_use_h265=true",
-        ].join(" ");
+        await setGeneratedEnvironmentVariable(outputDirectory, "VSLANG", "1033");
+        await ensureWindowsSdkEnvironment(outputDirectory);
 
-        runCmd(
-            path.join(depotToolsDir, "gn.bat"),
-            ["gen", `out/${webRtcProfile}`, `--args=${gnArgs}`],
-            { cwd: webRtcSourceDir, env: environment },
-        );
-
-        runCmd(path.join(depotToolsDir, "ninja.bat"), ["-C", `out/${webRtcProfile}`], {
+        runCmd("ninja.bat", ["-C", `out/${webRtcProfile}`], {
             cwd: webRtcSourceDir,
             env: environment,
         });
+
+        await writeFile(buildStamp, expectedBuild);
     }
 
-    if (!existsSyncNative(path.join(webRtcSourceDir, "out", webRtcProfile, "obj", "webrtc.lib"))) {
+    if (!existsSyncNative(library)) {
         throw new Error(`WebRTC ${webRtcProfile} build is incomplete`);
     }
 
@@ -220,6 +267,18 @@ async function ensureFfmpeg() {
 
     if (await ffmpegUsable(ffmpegDir)) {
         console.log(`FFmpeg: ${ffmpegDir}`);
+
+        return;
+    }
+
+    const globalFfmpeg = findExecutablePath("ffmpeg.exe");
+    const globalFfmpegDir = globalFfmpeg
+        ? path.dirname(path.dirname(globalFfmpeg))
+        : undefined;
+    if (globalFfmpegDir && (await ffmpegUsable(globalFfmpegDir))) {
+        await removeDirectory(ffmpegDir, streamingThirdPartyDir);
+        await symlink(globalFfmpegDir, ffmpegDir, "junction");
+        console.log(`FFmpeg: ${globalFfmpegDir}`);
 
         return;
     }
@@ -290,12 +349,11 @@ async function setupConvertDependencies() {
     ) {
         await mkdir(vcpkgRoot, { recursive: true });
 
-        run(path.join(vcpkgRoot, "vcpkg.exe"), [
-            "install",
-            "shaderc:x64-windows",
-            "spirv-cross:x64-windows",
-            "--disable-metrics",
-        ]);
+        run(
+            "vcpkg.exe",
+            ["install", "shaderc:x64-windows", "spirv-cross:x64-windows", "--disable-metrics"],
+            { env: toolEnvironment([vcpkgRoot]) },
+        );
     }
 
     if (!existsSyncNative(path.join(libplaceboSourceDir, "meson.build"))) {
@@ -339,11 +397,14 @@ async function setupConvertDependencies() {
         ),
     );
 
-    const clangCl = findFirstExisting([
+    const configuredClangCl = findFirstExisting([
         process.env.CLANG_CL,
         path.join(process.env.ProgramFiles ?? "C:\\Program Files", "LLVM", "bin", "clang-cl.exe"),
         "D:\\Program Files\\LLVM\\bin\\clang-cl.exe",
     ]);
+    const clangCl = configuredClangCl
+        ? path.basename(configuredClangCl)
+        : await findExecutable("clang-cl.exe", ["--version"]);
 
     if (!clangCl) {
         throw new Error("clang-cl was not found; install LLVM and add it to PATH");
@@ -355,19 +416,24 @@ async function setupConvertDependencies() {
     }
 
     const meson = await findMeson();
-    const environment = {
-        ...process.env,
-        PATH: `${path.dirname(ninja)};${process.env.PATH ?? ""}`,
-        CC: clangCl,
-        CXX: clangCl,
-        PKG_CONFIG: pkgConfig,
-        PKG_CONFIG_PATH: libplaceboPkgConfigDir,
-    };
+    const environment = toolEnvironment(
+        [
+            ...ninja.paths,
+            path.dirname(pkgConfig),
+            configuredClangCl ? path.dirname(configuredClangCl) : undefined,
+        ],
+        {
+            CC: clangCl,
+            CXX: clangCl,
+            PKG_CONFIG: path.basename(pkgConfig),
+            PKG_CONFIG_PATH: libplaceboPkgConfigDir,
+        },
+    );
 
     const buildConfig = JSON.stringify({
         compiler: clangCl,
-        ninja,
-        pkgConfig,
+        ninja: ninja.command,
+        pkgConfig: path.basename(pkgConfig),
         pkgConfigPath: libplaceboPkgConfigDir,
     });
 
@@ -403,10 +469,12 @@ async function setupConvertDependencies() {
         "-Dtests=false",
     ];
 
-    runCommand([...meson, ...mesonArgs], { env: environment });
+    run(meson[0], [...meson.slice(1), ...mesonArgs], { env: environment });
     await writeFile(buildConfigPath, buildConfig);
 
-    runCommand([...meson, "compile", "-C", libplaceboBuildDir], { env: environment });
+    run(meson[0], [...meson.slice(1), "compile", "-C", libplaceboBuildDir], {
+        env: environment,
+    });
     await stageLibplacebo(vcpkgInstalled);
 
     console.log(`libplacebo: ${libplaceboInstallDir}`);
@@ -461,6 +529,11 @@ async function ensureVcpkg() {
         return process.env.VCPKG_ROOT;
     }
 
+    const globalVcpkg = findExecutablePath("vcpkg.exe");
+    if (globalVcpkg) {
+        return path.dirname(globalVcpkg);
+    }
+
     const existing = [
         "C:\\Program Files\\vcpkg",
         "C:\\vcpkg",
@@ -474,8 +547,9 @@ async function ensureVcpkg() {
     await mkdir(convertThirdPartyDir, { recursive: true });
 
     run("git", ["clone", "https://github.com/microsoft/vcpkg.git", destination]);
-    runCmd(path.join(destination, "bootstrap-vcpkg.bat"), ["-disableMetrics"], {
+    runCmd("bootstrap-vcpkg.bat", ["-disableMetrics"], {
         cwd: destination,
+        env: toolEnvironment([destination]),
     });
 
     if (!existsSyncNative(path.join(destination, "vcpkg.exe"))) {
@@ -651,18 +725,10 @@ async function downloadFile(url, destination) {
 
 async function extractArchive(archive, destination) {
     if (process.platform === "win32") {
-        run(process.env.ComSpec ?? "cmd.exe", [
-            "/d",
-            "/s",
-            "/c",
-            cmdLine("powershell.exe", [
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                `Expand-Archive -LiteralPath '${archive.replaceAll("'", "''")}' ` +
-                    `-DestinationPath '${destination.replaceAll("'", "''")}' -Force`,
-            ]),
-        ]);
+        runPowerShellScript(
+            `Expand-Archive -LiteralPath '${archive.replaceAll("'", "''")}' ` +
+                `-DestinationPath '${destination.replaceAll("'", "''")}' -Force`,
+        );
 
         return;
     }
@@ -687,20 +753,140 @@ function pkgConfigFile(name, prefix, description, version, libraries, includeDir
 }
 
 function depotToolsEnvironment() {
-    return {
-        ...process.env,
+    return toolEnvironment([depotToolsDir, depotToolsBootstrapDir], {
+        DEPOT_TOOLS_UPDATE: "0",
         DEPOT_TOOLS_WIN_TOOLCHAIN: "0",
-        PATH: `${depotToolsDir};${process.env.PATH ?? ""}`,
+        PYTHONIOENCODING: "utf-8",
+        PYTHONUTF8: "1",
+        VSLANG: "1033",
+    });
+}
+
+function toolEnvironment(directories, overrides = {}) {
+    const environment = {
+        ...process.env,
+        ...overrides,
     };
+    const searchPaths = [...directories, ...(environment.PATH ?? "").split(path.delimiter)].filter(
+        Boolean,
+    );
+
+    environment.PATH = Array.from(new Set(searchPaths)).join(path.delimiter);
+    return environment;
+}
+
+async function setGeneratedEnvironmentVariable(directory, name, value) {
+    for (const architecture of ["x86", "x64"]) {
+        const environmentFile = path.join(directory, `environment.${architecture}`);
+        if (!existsSyncNative(environmentFile)) {
+            continue;
+        }
+
+        const prefix = `${name.toLowerCase()}=`;
+        const entries = (await readFile(environmentFile, "utf8"))
+            .split("\0")
+            .filter(Boolean)
+            .filter((entry) => !entry.toLowerCase().startsWith(prefix));
+        entries.push(`${name}=${value}`);
+
+        await writeFile(environmentFile, `${entries.join("\0")}\0\0`, "utf8");
+    }
+}
+
+async function ensureWindowsSdkEnvironment(directory) {
+    const windowsKits = path.join(
+        process.env.ProgramFilesX86 ?? "C:\\Program Files (x86)",
+        "Windows Kits",
+        "10",
+    );
+    const libRoot = path.join(windowsKits, "Lib");
+    const versions = (await readdir(libRoot, { withFileTypes: true }))
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+        .sort((left, right) => right.localeCompare(left, undefined, { numeric: true }));
+    const version = versions.find((candidate) =>
+        existsSyncNative(path.join(libRoot, candidate, "um", "x64", "advapi32.lib")),
+    );
+    if (!version) {
+        throw new Error("Windows SDK libraries were not found");
+    }
+
+    const includePaths = ["ucrt", "um", "shared", "winrt", "cppwinrt"].map((name) =>
+        path.join(windowsKits, "Include", version, name),
+    );
+    for (const architecture of ["x86", "x64"]) {
+        const environmentFile = path.join(directory, `environment.${architecture}`);
+        if (!existsSyncNative(environmentFile)) {
+            continue;
+        }
+
+        const entries = (await readFile(environmentFile, "utf8"))
+            .split("\0")
+            .filter(Boolean);
+        appendGeneratedEnvironmentPaths(entries, "INCLUDE", includePaths, ";");
+        appendGeneratedEnvironmentPaths(
+            entries,
+            "LIB",
+            [
+                path.join(libRoot, version, "ucrt", architecture),
+                path.join(libRoot, version, "um", architecture),
+            ],
+            ";",
+        );
+        appendGeneratedEnvironmentPaths(
+            entries,
+            "PATH",
+            [path.join(windowsKits, "bin", version, architecture)],
+            path.delimiter,
+        );
+
+        await writeFile(environmentFile, `${entries.join("\0")}\0\0`, "utf8");
+    }
+}
+
+function appendGeneratedEnvironmentPaths(entries, name, additions, separator) {
+    const index = entries.findIndex((entry) =>
+        entry.toLowerCase().startsWith(`${name.toLowerCase()}=`),
+    );
+    const current = index >= 0 ? entries[index].slice(name.length + 1) : "";
+    const values = current.split(separator).filter(Boolean);
+    for (const addition of additions) {
+        if (!values.includes(addition)) {
+            values.push(addition);
+        }
+    }
+
+    const entry = `${name}=${values.join(separator)}`;
+    if (index >= 0) {
+        entries[index] = entry;
+    } else {
+        entries.push(entry);
+    }
+}
+
+async function patchWebRtcSources() {
+    const rtpConfig = path.join(webRtcSourceDir, "call", "rtp_config.cc");
+    if (!existsSyncNative(rtpConfig)) {
+        return;
+    }
+
+    const source = await readFile(rtpConfig, "utf8");
+    const patched = source.replace(
+        "stream_config.rtx.emplace();",
+        "stream_config.rtx.emplace(RtpStreamConfig::Rtx{});",
+    );
+    if (patched !== source) {
+        await writeFile(rtpConfig, patched);
+    }
 }
 
 async function findMeson() {
-    const executable = await findExecutable("meson.exe", ["--version"], ["meson", "--version"]);
-    if (executable) {
-        return [executable];
+    const meson = findExecutablePath("meson.exe") ?? findExecutablePath("meson");
+    if (meson) {
+        return [meson];
     }
 
-    const python = await findExecutable("python.exe", ["--version"], ["python", "--version"]);
+    const python = findExecutablePath("python.exe") ?? findExecutablePath("python");
     if (python) {
         const result = spawnSync(python, ["-c", "import mesonbuild"], {
             stdio: "ignore",
@@ -717,7 +903,10 @@ async function findMeson() {
 async function findNinja() {
     const executable = await findExecutable("ninja.exe");
     if (executable) {
-        return executable;
+        return {
+            command: executable,
+            paths: [],
+        };
     }
 
     const programFiles = process.env.ProgramFiles ?? "C:\\Program Files";
@@ -731,12 +920,20 @@ async function findNinja() {
     ].join("\n");
 
     const result = spawnSync(
-        "powershell.exe",
+        powershellExecutable(),
         ["-NoProfile", "-NonInteractive", "-Command", script],
         { encoding: "utf8" },
     );
 
-    return result.status === 0 ? result.stdout.trim() || undefined : undefined;
+    const executablePath = result.status === 0 ? result.stdout.trim() : "";
+    if (!executablePath) {
+        return undefined;
+    }
+
+    return {
+        command: path.basename(executablePath),
+        paths: [path.dirname(executablePath)],
+    };
 }
 
 async function findExecutable(name, versionArgs = ["--version"], fallbackArgs) {
@@ -750,10 +947,19 @@ async function findExecutable(name, versionArgs = ["--version"], fallbackArgs) {
 
     const where = spawnSync("where.exe", [name], { encoding: "utf8" });
     if (where.status === 0) {
-        return where.stdout.split(/\r?\n/).find(Boolean)?.trim();
+        return name;
     }
 
     return undefined;
+}
+
+function findExecutablePath(name) {
+    const where = spawnSync("where.exe", [name], { encoding: "utf8" });
+    if (where.status !== 0) {
+        return undefined;
+    }
+
+    return where.stdout.split(/\r?\n/).find(Boolean)?.trim();
 }
 
 function findFirstExisting(candidates) {
@@ -803,28 +1009,23 @@ function relativePath(target) {
 }
 
 function runYarn(commandArgs) {
-    run("yarn", commandArgs, { shell: true });
+    runCmd("yarn", commandArgs);
 }
 
 function runCmd(file, commandArgs, options = {}) {
-    run(process.env.ComSpec ?? "cmd.exe", ["/d", "/s", "/c", cmdLine(file, commandArgs)], options);
-}
-
-function runCommand(commandArgs, options = {}) {
-    run(commandArgs[0], commandArgs.slice(1), options);
+    console.log(`> ${file} ${commandArgs.join(" ")}`);
+    runPowerShellScript(powershellCommand(file, commandArgs), {
+        ...options,
+        log: false,
+    });
 }
 
 function run(file, commandArgs, options = {}) {
-    const useShell = options.shell === true;
-    const actualFile = useShell && process.platform === "win32" ? process.env.ComSpec : file;
-    const actualArgs =
-        useShell && process.platform === "win32"
-            ? ["/d", "/s", "/c", cmdLine(file, commandArgs)]
-            : commandArgs;
+    if (options.log !== false) {
+        console.log(`> ${file} ${commandArgs.join(" ")}`);
+    }
 
-    console.log(`> ${file} ${commandArgs.join(" ")}`);
-
-    const result = spawnSync(actualFile, actualArgs, {
+    const result = spawnSync(file, commandArgs, {
         cwd: options.cwd ?? root,
         env: options.env ?? process.env,
         stdio: "inherit",
@@ -839,16 +1040,32 @@ function run(file, commandArgs, options = {}) {
     }
 }
 
-function cmdLine(file, commandArgs) {
-    return [file, ...commandArgs].map(cmdQuote).join(" ");
+function runPowerShellScript(script, options = {}) {
+    run(
+        powershellExecutable(),
+        ["-NoProfile", "-NonInteractive", "-Command", script],
+        options,
+    );
 }
 
-function cmdQuote(value) {
-    if (/^[A-Za-z0-9_./:=+-]+$/.test(value)) {
-        return value;
-    }
+function powershellExecutable() {
+    return path.join(
+        process.env.SystemRoot ?? "C:\\Windows",
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+    );
+}
 
-    return `"${value.replaceAll('"', '""')}"`;
+function powershellCommand(file, commandArgs) {
+    const command = [file, ...commandArgs].map(powershellQuote).join(" ");
+
+    return `& ${command}; exit $LASTEXITCODE`;
+}
+
+function powershellQuote(value) {
+    return `'${value.replaceAll("'", "''")}'`;
 }
 
 async function listFiles(directory) {
