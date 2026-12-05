@@ -57,9 +57,10 @@ const WEBRTC_ARGS = {
     rtc_include_tests: false,
     rtc_build_examples: false,
     use_custom_libcxx: false,
-    rtc_use_h264: true,
+    rtc_use_h264: false,
     rtc_use_h265: true,
 };
+
 const LIBPLACEBO_VERSION = "v7.387.0";
 const FFMPEG_ARCHIVE = "ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip";
 const FFMPEG_URL =
@@ -267,18 +268,6 @@ async function ensureFfmpeg() {
 
     if (await ffmpegUsable(ffmpegDir)) {
         console.log(`FFmpeg: ${ffmpegDir}`);
-
-        return;
-    }
-
-    const globalFfmpeg = findExecutablePath("ffmpeg.exe");
-    const globalFfmpegDir = globalFfmpeg
-        ? path.dirname(path.dirname(globalFfmpeg))
-        : undefined;
-    if (globalFfmpegDir && (await ffmpegUsable(globalFfmpegDir))) {
-        await removeDirectory(ffmpegDir, streamingThirdPartyDir);
-        await symlink(globalFfmpegDir, ffmpegDir, "junction");
-        console.log(`FFmpeg: ${globalFfmpegDir}`);
 
         return;
     }
@@ -673,6 +662,22 @@ async function ffmpegUsable(directory) {
         return false;
     }
 
+    const d3d11Header = path.join(directory, "include", "libavutil", "hwcontext_d3d11va.h");
+    if (!existsSyncNative(d3d11Header)) {
+        return false;
+    }
+
+    const header = await readFile(d3d11Header, "utf8");
+    const deviceContextStart = header.indexOf("typedef struct AVD3D11VADeviceContext");
+    const deviceContextEnd = header.indexOf("} AVD3D11VADeviceContext;", deviceContextStart);
+    if (
+        deviceContextStart < 0 ||
+        deviceContextEnd < 0 ||
+        !header.slice(deviceContextStart, deviceContextEnd).includes("BindFlags")
+    ) {
+        return false;
+    }
+
     return (
         existsSyncNative(path.join(directory, "include", "libavcodec", "avcodec.h")) &&
         existsSyncNative(path.join(directory, "lib", importLibraryName("avcodec"))) &&
@@ -820,9 +825,7 @@ async function ensureWindowsSdkEnvironment(directory) {
             continue;
         }
 
-        const entries = (await readFile(environmentFile, "utf8"))
-            .split("\0")
-            .filter(Boolean);
+        const entries = (await readFile(environmentFile, "utf8")).split("\0").filter(Boolean);
         appendGeneratedEnvironmentPaths(entries, "INCLUDE", includePaths, ";");
         appendGeneratedEnvironmentPaths(
             entries,
@@ -1041,11 +1044,7 @@ function run(file, commandArgs, options = {}) {
 }
 
 function runPowerShellScript(script, options = {}) {
-    run(
-        powershellExecutable(),
-        ["-NoProfile", "-NonInteractive", "-Command", script],
-        options,
-    );
+    run(powershellExecutable(), ["-NoProfile", "-NonInteractive", "-Command", script], options);
 }
 
 function powershellExecutable() {

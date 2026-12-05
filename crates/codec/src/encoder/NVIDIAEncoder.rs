@@ -193,6 +193,9 @@ impl Encoder {
 
         let frame = unsafe { &mut *self.frame };
 
+        frame.width = input.width as i32;
+        frame.height = input.height as i32;
+        frame.format = AV_PIX_FMT_D3D11 as i32;
         frame.pts = (u128::from(input.timestamp_us) * 90 / 1000).min(i64::MAX as u128) as i64;
         frame.pict_type = if input.ty == VideoFrameType::Key {
             AV_PICTURE_TYPE_I
